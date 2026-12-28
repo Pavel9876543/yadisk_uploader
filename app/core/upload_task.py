@@ -1,15 +1,9 @@
-"""
-Модуль описывает сущность задачи загрузки.
-Используется для передачи данных между GUI, очередью и загрузчиком.
-"""
-
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
 
 
 class TaskStatus(Enum):
-    """Статусы задачи загрузки."""
     PENDING = "pending"
     IN_PROGRESS = "in_progress"
     DONE = "done"
@@ -17,13 +11,20 @@ class TaskStatus(Enum):
     CANCELLED = "cancelled"
 
 
+@dataclass(frozen=True)
+class UploadResult:
+    uploaded: int = 0
+    skipped: int = 0
+    failed: tuple[tuple[str, str], ...] = ()
+
+
 @dataclass
 class UploadTask:
-    """
-    Модель задачи загрузки одной папки.
-    """
     local_path: Path
     yadisk_path: str
     category: str
+    label: str = ""
+    extensions: tuple[str, ...] | None = None
     status: TaskStatus = TaskStatus.PENDING
     error_message: str | None = None
+    result: UploadResult | None = None

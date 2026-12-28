@@ -1,14 +1,91 @@
 {
-  "local_paths": {
-    "processed_photos": "",
-    "raw_photos": "",
-    "processed_video": "",
-    "raw_video": ""
+  "app": {
+    "name": "YadiskUploader",
+    "version": "1.0.0",
+    "update_path": "/Программы/YadiskUploader"
   },
-  "yadisk_paths": {
-    "processed_photos": "/Медиатека/Богослужения",
-    "raw_photos": "/Медиатека/Богослужения",
-    "processed_video": "/Медиатека/Богослужения",
-    "raw_video": "/Медиатека/Богослужения"
-  }
+  "question": "Какой тип файлов вы отправляете?",
+  "options": [
+    {
+      "label": "Фото",
+      "question": "Какие фотографии вы отправляете?",
+      "options": [
+        {
+          "id": "processed_photos",
+          "label": "Обработанные фото",
+          "yadisk_path": "/Медиатека/Богослужения/{year}/{date}/Фото",
+          "extensions": [
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            ".tif",
+            ".tiff",
+            ".bmp",
+            ".gif",
+            ".heic",
+            ".heif",
+            ".avif"
+          ]
+        },
+        {
+          "id": "raw_photos",
+          "label": "Исходные фото",
+          "yadisk_path": "/Медиатека/Богослужения/{year}/{date}/Исходники/Фото",
+          "extensions": [
+            ".raw",
+            ".cr2",
+            ".cr3",
+            ".nef",
+            ".nrw",
+            ".arw",
+            ".srf",
+            ".sr2",
+            ".dng",
+            ".raf",
+            ".rw2",
+            ".orf",
+            ".pef",
+            ".srw",
+            ".rwl",
+            ".3fr",
+            ".iiq",
+            ".x3f"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "video",
+      "label": "Видео",
+      "yadisk_path": "/Медиатека/Богослужения/{year}/{date}/Видео",
+      "extensions": [
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".m4v",
+        ".mts",
+        ".m2ts",
+        ".wmv",
+        ".webm",
+        ".mpeg",
+        ".mpg",
+        ".3gp",
+        ".mxf",
+        ".ts"
+      ]
+    }
+  ],
+  "date_suffixes": [
+    "Пасха",
+    "Жатва",
+    "Рождество",
+    "Скрипичный оркестр",
+    "ОРНИ",
+    "Младший ОРНИ",
+    "Духовой оркестр с участием гостей",
+    "Духовой оркестр",
+    "С участием гостей"
+  ]
 }

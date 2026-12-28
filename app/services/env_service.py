@@ -4,8 +4,11 @@ from pathlib import Path
 from dotenv import dotenv_values, set_key
 import yadisk
 
+from services.config_service import user_data_dir
 
-ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+
+LEGACY_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+ENV_PATH = user_data_dir() / ".env"
 TOKEN_KEY = "YANDEX_TOKEN"
 
 
@@ -14,12 +17,16 @@ class EnvService:
         self.env_path = Path(env_path)
 
     def load_token(self) -> str:
-        if self.env_path.exists():
-            token = dotenv_values(self.env_path).get(TOKEN_KEY)
-            if token:
-                token = token.strip()
-                os.environ[TOKEN_KEY] = token
-                return token
+        candidates = [self.env_path]
+        if self.env_path == ENV_PATH:
+            candidates.append(LEGACY_ENV_PATH)
+        for path in candidates:
+            if path.exists():
+                token = dotenv_values(path).get(TOKEN_KEY)
+                if token:
+                    token = token.strip()
+                    os.environ[TOKEN_KEY] = token
+                    return token
 
         return os.getenv(TOKEN_KEY, "").strip()
 
@@ -45,6 +52,10 @@ class EnvService:
             raise RuntimeError("Не найден токен Яндекс.Диска (.env)")
 
         try:
-            return bool(yadisk.YaDisk(token=token).check_token())
+            client = yadisk.YaDisk(token=token)
+            try:
+                return bool(client.check_token(timeout=(10, 20), n_retries=0))
+            finally:
+                client.close()
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc

@@ -1,1336 +1,655 @@
-from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QFileDialog, QMessageBox, QProgressBar,
-    QFrame, QGridLayout, QScrollArea, QSizePolicy, QStyle, QApplication
-)
-from PyQt5.QtCore import QThread, Qt, QSize
+from datetime import date
 from pathlib import Path
-from datetime import datetime
-from pathlib import PurePosixPath
+from threading import Event
+from time import monotonic
+import shutil
 
-from services.config_service import ConfigService
-from services.env_service import EnvService
-from services.path_validator import PathValidator
-from services.yadisk_path_builder import build_yadisk_path
+from PyQt5.QtCore import QDate, QLocale, QThread, Qt, pyqtSignal
+from PyQt5.QtWidgets import (
+    QCalendarWidget, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+)
 
 from core.upload_queue import UploadQueue
-from core.upload_worker import UploadWorker
-from core.upload_task import UploadTask
 from core.upload_signals import UploadSignals
-
-from utils.category_labels import get_category_label
+from core.upload_task import UploadTask
+from core.upload_worker import UploadWorker
+from services.config_service import ConfigError, ConfigService, Question, validate_suffix
+from services.env_service import EnvService
+from services.path_validator import PathValidator
+from services.update_service import UpdateCancelled, UpdateError, UpdateService, is_frozen_windows
+from utils.error_translator import translate_exception
 
 from .help_dialog import HelpDialog
 
 
-CATEGORIES = [
-    ("processed_photos", "Обработанные фото"),
-    ("raw_photos", "Исходные фото"),
-    ("processed_video", "Обработанные видео"),
-    ("raw_video", "Исходные видео"),
-]
+class TokenCheck(QThread):
+    result = pyqtSignal(bool, str)
 
-CATEGORY_ACCENTS = {
-    "processed_photos": "#14b8a6",
-    "raw_photos": "#f59e0b",
-    "processed_video": "#3b82f6",
-    "raw_video": "#f97316",
-}
+    def __init__(self, service, token, parent=None):
+        super().__init__(parent)
+        self.service = service
+        self.token = token
 
-CATEGORY_DETAILS = {
-    "processed_photos": "Фото / готовый материал",
-    "raw_photos": "Фото / исходники",
-    "processed_video": "Видео / готовый материал",
-    "raw_video": "Видео / исходники",
-}
+    def run(self):
+        try:
+            self.result.emit(self.service.check_token(self.token), "")
+        except Exception as exc:
+            self.result.emit(False, translate_exception(exc))
 
-CATEGORY_ICONS = {
-    "processed_photos": QStyle.SP_FileDialogContentsView,
-    "raw_photos": QStyle.SP_FileDialogDetailedView,
-    "processed_video": QStyle.SP_MediaPlay,
-    "raw_video": QStyle.SP_FileIcon,
-}
+
+class UpdateThread(QThread):
+    progress = pyqtSignal(str, object, object)
+
+    def __init__(self, service, release=None, parent=None):
+        super().__init__(parent)
+        self.service = service
+        self.release = release
+        self.value = None
+        self.error = ""
+        self.cancelled = False
+        self._stop = Event()
+        self._last_progress = 0.0
+        self._last_phase = ""
+
+    def cancel(self):
+        self._stop.set()
+
+    def _progress(self, phase, done, total):
+        now = monotonic()
+        if phase != self._last_phase or done == total or now - self._last_progress >= 0.1:
+            self._last_phase = phase
+            self._last_progress = now
+            self.progress.emit(phase, done, total)
+
+    def run(self):
+        try:
+            if self.release is None:
+                self.value = self.service.check()
+            else:
+                self.value = self.service.prepare(self.release, self._progress, self._stop.is_set)
+            if self._stop.is_set():
+                if self.release is not None and self.value is not None:
+                    shutil.rmtree(self.value.work_dir, ignore_errors=True)
+                self.value = None
+                self.cancelled = True
+        except UpdateCancelled:
+            self.cancelled = True
+        except Exception as exc:
+            self.error = str(exc) if isinstance(exc, UpdateError) else translate_exception(exc)
 
 
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Yandex Disk Uploader")
-        self.resize(1120, 760)
-        self.setMinimumSize(940, 660)
+        self.resize(820, 560)
+        self.setMinimumSize(640, 430)
 
-        # ─── СЕРВИСЫ ───────────────────────────────────────────────
         self.config_service = ConfigService()
         self.env_service = EnvService()
-        self.validator = PathValidator()
+        self.config = None
+        self.config_error = ""
+        self.local_paths = {}
+        self.settings_error = ""
+        try:
+            self.config = self.config_service.load()
+        except ConfigError as exc:
+            self.config_error = str(exc)
+        try:
+            self.local_paths = self.config_service.load_local_paths()
+        except ConfigError as exc:
+            self.settings_error = str(exc)
 
-        # ─── СОСТОЯНИЕ ─────────────────────────────────────────────
-        self.upload_in_progress = False
-        self.app_start_time = datetime.now()
-
-        # ─── ДАННЫЕ ────────────────────────────────────────────────
         self.local_inputs = {}
-        self.yadisk_inputs = {}
-        self.final_yadisk_paths = {}
-        self.upload_buttons = {}
-        self.category_panels = {}
-        self.category_status_labels = {}
-        self.token_input = None
-        self.token_status_label = None
+        self.upload_in_progress = False
+        self._closing = False
+        self._token_check = None
+        self._update_thread = None
+        self._update_installing = False
+        self.app_info = self.config.app if self.config else None
+        if self.app_info:
+            self.setWindowTitle(f"{self.app_info.name} — {self.app_info.version}")
 
-        # ─── КОНФИГ (ОДИН РАЗ) ─────────────────────────────────────
-        self.config = self.config_service.load()
-
-        # ─── UI ────────────────────────────────────────────────────
         self._init_ui()
-        self._init_final_yadisk_paths()
-        self._load_paths_from_config()
-        self._load_token_from_env()
+        self.token_input.setText(self.env_service.load_token())
 
-        # ─── ЗАГРУЗКА ──────────────────────────────────────────────
         self.upload_queue = UploadQueue()
         self.upload_signals = UploadSignals()
-
         self.upload_thread = QThread(self)
-        self.upload_worker = UploadWorker(
-            queue=self.upload_queue,
-            signals=self.upload_signals
-        )
+        self.upload_worker = UploadWorker(self.upload_queue, self.upload_signals)
         self.upload_worker.moveToThread(self.upload_thread)
-
         self.upload_thread.started.connect(self.upload_worker.run)
-
+        self.upload_thread.finished.connect(self._thread_finished)
         self.upload_signals.task_started.connect(self.on_task_started)
         self.upload_signals.task_progress.connect(self.on_task_progress)
         self.upload_signals.task_finished.connect(self.on_task_finished)
         self.upload_signals.task_error.connect(self.on_task_error)
         self.upload_signals.task_cancelled.connect(self.on_task_cancelled)
-
         self.upload_thread.start()
-
-    # ==================================================================
-    # UI
-    # ==================================================================
 
     def _init_ui(self):
         self.setObjectName("AppRoot")
-        self._apply_styles()
+        self.setStyleSheet("""
+            QWidget#AppRoot { background: #eef2f6; }
+            QWidget { font-family: "Segoe UI", "Arial", sans-serif; font-size: 14px; color: #233143; }
+            QFrame#Panel { background: #ffffff; border: 1px solid #d6dee7; border-radius: 9px; }
+            QLabel#Title { font-size: 24px; font-weight: 700; }
+            QLabel#Section { font-size: 16px; font-weight: 700; }
+            QLabel#Hint { color: #526579; }
+            QLabel#Error { color: #b42318; }
+            QLineEdit { background: white; border: 1px solid #b9c9d8; border-radius: 5px; padding: 8px; }
+            QLineEdit:focus { border-color: #168c83; }
+            QPushButton { background: white; border: 1px solid #b9c9d8; border-radius: 5px; padding: 9px 14px; }
+            QPushButton:hover { background: #e6f3f1; }
+            QPushButton#Send { background: #11776f; border: 1px solid #11776f; color: white; font-weight: 700; }
+            QPushButton#Send:hover { background: #0e625b; }
+            QPushButton:disabled, QPushButton#Send:disabled { background: #e5e9ef; color: #8190a0; border-color: #d3dae2; }
+            QTabWidget::pane { border: 1px solid #d6dee7; background: #f7f9fc; border-radius: 7px; }
+            QTabBar::tab { background: #e0e6ed; padding: 11px 22px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
+            QTabBar::tab:selected { background: #f7f9fc; font-weight: 700; }
+            QProgressBar { background: #e4e9ef; border: none; border-radius: 5px; text-align: center; min-height: 23px; }
+            QProgressBar::chunk { background: #66c8b7; border-radius: 5px; }
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
 
-        layout = QHBoxLayout()
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(18)
+        header = QHBoxLayout()
+        title = QLabel(self.app_info.name if self.app_info else "Загрузка на Яндекс.Диск")
+        title.setObjectName("Title")
+        header.addWidget(title)
+        header.addStretch()
+        help_button = QPushButton("Справка")
+        help_button.clicked.connect(lambda: HelpDialog(self).exec_())
+        header.addWidget(help_button)
+        root.addLayout(header)
 
-        workspace = QWidget()
-        workspace.setObjectName("Workspace")
-        workspace_layout = QVBoxLayout(workspace)
-        workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.setSpacing(14)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._upload_tab(), "Загрузка")
+        self.tabs.addTab(self._settings_tab(), "Настройки")
+        root.addWidget(self.tabs, 1)
 
-        workspace_layout.addWidget(self._build_header())
-        workspace_layout.addWidget(self._build_token_panel())
-        workspace_layout.addWidget(self._build_categories_area(), 1)
-        workspace_layout.addWidget(self._build_status_panel())
+    @staticmethod
+    def _hint(text):
+        label = QLabel(text)
+        label.setObjectName("Hint")
+        label.setWordWrap(True)
+        return label
 
-        layout.addWidget(self._build_sidebar())
-        layout.addWidget(workspace, 1)
-
-        self.setLayout(layout)
-
-    def _build_sidebar(self):
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(248)
-
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(16)
-
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(12)
-
-        brand_icon = QLabel()
-        brand_icon.setObjectName("BrandIcon")
-        brand_icon.setFixedSize(48, 48)
-        brand_icon.setAlignment(Qt.AlignCenter)
-        brand_icon.setText("YD")
-
-        brand_text = QVBoxLayout()
-        brand_text.setSpacing(1)
-        brand_title = QLabel("Yandex Disk")
-        brand_title.setObjectName("SidebarTitle")
-        brand_subtitle = QLabel("Uploader")
-        brand_subtitle.setObjectName("SidebarSubtitle")
-        brand_text.addWidget(brand_title)
-        brand_text.addWidget(brand_subtitle)
-
-        brand_row.addWidget(brand_icon)
-        brand_row.addLayout(brand_text, 1)
-        layout.addLayout(brand_row)
-
-        session_panel = QFrame()
-        session_panel.setObjectName("SidebarPanel")
-        session_layout = QVBoxLayout(session_panel)
-        session_layout.setContentsMargins(14, 12, 14, 12)
-        session_layout.setSpacing(10)
-
-        session_label = QLabel("Сессия")
-        session_label.setObjectName("SidebarLabel")
-        session_date = QLabel(self.app_start_time.strftime("%Y.%m.%d"))
-        session_date.setObjectName("SidebarMetric")
-        session_layout.addWidget(session_label)
-        session_layout.addWidget(session_date)
-
-        layout.addWidget(session_panel)
-
-        counters_panel = QFrame()
-        counters_panel.setObjectName("SidebarPanel")
-        counters_layout = QGridLayout(counters_panel)
-        counters_layout.setContentsMargins(14, 12, 14, 12)
-        counters_layout.setHorizontalSpacing(10)
-        counters_layout.setVerticalSpacing(8)
-
-        categories_count = QLabel(str(len(CATEGORIES)))
-        categories_count.setObjectName("CounterValue")
-        categories_label = QLabel("категории")
-        categories_label.setObjectName("CounterLabel")
-        mode_count = QLabel("1")
-        mode_count.setObjectName("CounterValue")
-        mode_label = QLabel("поток")
-        mode_label.setObjectName("CounterLabel")
-
-        counters_layout.addWidget(categories_count, 0, 0)
-        counters_layout.addWidget(categories_label, 1, 0)
-        counters_layout.addWidget(mode_count, 0, 1)
-        counters_layout.addWidget(mode_label, 1, 1)
-        counters_layout.setColumnStretch(0, 1)
-        counters_layout.setColumnStretch(1, 1)
-
-        layout.addWidget(counters_panel)
-
-        btn_save = QPushButton("Сохранить")
-        btn_save.setObjectName("SidebarButton")
-        btn_save.setMinimumHeight(42)
-        btn_save.setIcon(self.style().standardIcon(QStyle.SP_DialogSaveButton))
-        btn_save.setIconSize(QSize(18, 18))
-        btn_save.clicked.connect(self._save_paths)
-
-        btn_help = QPushButton("Справка")
-        btn_help.setObjectName("SidebarButton")
-        btn_help.setMinimumHeight(42)
-        btn_help.setIcon(self.style().standardIcon(QStyle.SP_DialogHelpButton))
-        btn_help.setIconSize(QSize(18, 18))
-        btn_help.clicked.connect(self._show_help)
-
-        layout.addWidget(btn_save)
-        layout.addWidget(btn_help)
-        layout.addStretch(1)
-
-        footer = QLabel("Готов к загрузке")
-        footer.setObjectName("SidebarFooter")
-        footer.setAlignment(Qt.AlignCenter)
-        layout.addWidget(footer)
-
-        return sidebar
-
-    def _build_header(self):
-        header = QFrame()
-        header.setObjectName("Header")
-
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(22, 18, 22, 18)
-        header_layout.setSpacing(16)
-
-        title_box = QVBoxLayout()
-        title_box.setSpacing(5)
-
-        title = QLabel("Загрузка медиатеки")
-        title.setObjectName("AppTitle")
-
-        subtitle = QLabel(
-            f"Yandex Disk / {self.app_start_time.strftime('%Y.%m.%d')}"
-        )
-        subtitle.setObjectName("MutedText")
-
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-
-        header_layout.addLayout(title_box, 1)
-
-        ready_badge = QLabel("Готово")
-        ready_badge.setObjectName("HeaderBadge")
-        ready_badge.setAlignment(Qt.AlignCenter)
-        header_layout.addWidget(ready_badge)
-
-        return header
-
-    def _build_token_panel(self):
+    @staticmethod
+    def _panel():
         panel = QFrame()
-        panel.setObjectName("TokenPanel")
+        panel.setObjectName("Panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(11)
+        return panel, layout
 
-        grid = QGridLayout(panel)
-        grid.setContentsMargins(22, 16, 22, 16)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(10)
+    def _upload_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 16)
+        panel, content = self._panel()
 
-        title = QLabel("Токен Яндекс.Диска")
-        title.setObjectName("CategoryTitle")
+        heading = QLabel("Папка с файлами")
+        heading.setObjectName("Section")
+        content.addWidget(heading)
+        self.source_input = QLineEdit()
+        self.source_input.setPlaceholderText("Выберите папку или оставьте поле пустым")
+        self.source_input.setClearButtonEnabled(True)
+        self.browse_button = QPushButton("Обзор…")
+        self.browse_button.clicked.connect(lambda: self._browse(self.source_input))
+        row = QHBoxLayout()
+        row.addWidget(self.source_input, 1)
+        row.addWidget(self.browse_button)
+        content.addLayout(row)
+        content.addWidget(self._hint("Если поле пустое, будет использована папка по умолчанию для выбранного типа файлов."))
+        self.send_button = QPushButton("Отправить")
+        self.send_button.setObjectName("Send")
+        self.send_button.clicked.connect(self._upload_clicked)
+        self.send_button.setEnabled(self.config is not None)
+        content.addWidget(self.send_button)
+        if self.config_error:
+            error = self._hint(self.config_error)
+            error.setObjectName("Error")
+            content.addWidget(error)
+        layout.addWidget(panel)
 
-        self.token_status_label = QLabel("Токен не задан")
-        self.token_status_label.setObjectName("TokenStatusBadge")
-        self.token_status_label.setProperty("state", "empty")
-        self.token_status_label.setAlignment(Qt.AlignCenter)
-        self.token_status_label.setMinimumWidth(118)
+        panel, content = self._panel()
+        self.current_state_label = QLabel("Ожидание")
+        self.current_state_label.setObjectName("Section")
+        self.current_detail_label = self._hint("Готов к загрузке")
+        self.current_detail_label.setTextFormat(Qt.PlainText)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setFormat("Ожидание загрузки")
+        self.cancel_button = QPushButton("Отменить загрузку")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self._cancel_upload)
+        content.addWidget(self.current_state_label)
+        content.addWidget(self.current_detail_label)
+        row = QHBoxLayout()
+        row.addWidget(self.progress_bar, 1)
+        row.addWidget(self.cancel_button)
+        content.addLayout(row)
+        layout.addWidget(panel)
+        layout.addStretch()
+        return page
 
-        token_label = QLabel("OAuth-токен")
-        token_label.setObjectName("FieldLabel")
-        token_label.setMinimumWidth(112)
-
-        self.token_input = QLineEdit()
-        self.token_input.setPlaceholderText("YANDEX_TOKEN")
-        self.token_input.setEchoMode(QLineEdit.Password)
-        self.token_input.setMinimumHeight(40)
-        self.token_input.setClearButtonEnabled(True)
-
-        btn_save_token = QPushButton("Сохранить токен")
-        btn_save_token.setObjectName("SecondaryButton")
-        btn_save_token.setMinimumHeight(40)
-        btn_save_token.setMinimumWidth(152)
-        btn_save_token.setIcon(self.style().standardIcon(QStyle.SP_DialogSaveButton))
-        btn_save_token.setIconSize(QSize(18, 18))
-        btn_save_token.setToolTip("Сохранить токен в .env")
-        btn_save_token.clicked.connect(self._save_token)
-
-        btn_check_token = QPushButton("Проверить")
-        btn_check_token.setObjectName("SecondaryButton")
-        btn_check_token.setMinimumHeight(40)
-        btn_check_token.setMinimumWidth(128)
-        btn_check_token.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
-        btn_check_token.setIconSize(QSize(18, 18))
-        btn_check_token.setToolTip("Проверить соединение с Яндекс.Диском")
-        btn_check_token.clicked.connect(self._check_yadisk_connection)
-
-        grid.addWidget(title, 0, 0, 1, 3)
-        grid.addWidget(self.token_status_label, 0, 3, 1, 1, Qt.AlignRight)
-        grid.addWidget(token_label, 1, 0)
-        grid.addWidget(self.token_input, 1, 1)
-        grid.addWidget(btn_save_token, 1, 2)
-        grid.addWidget(btn_check_token, 1, 3)
-        grid.setColumnStretch(1, 1)
-
-        return panel
-
-    def _build_categories_area(self):
+    def _settings_tab(self):
         scroll = QScrollArea()
-        scroll.setObjectName("CategoryScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 16)
 
-        content = QWidget()
-        content.setObjectName("CategoryContent")
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 2, 6, 2)
-        content_layout.setSpacing(14)
+        token_panel, content = self._panel()
+        title = QLabel("Токен Яндекс.Диска")
+        title.setObjectName("Section")
+        content.addWidget(title)
+        self.token_input = QLineEdit()
+        self.token_input.setEchoMode(QLineEdit.Password)
+        self.token_input.setPlaceholderText("OAuth-токен")
+        self.token_save_button = QPushButton("Сохранить")
+        self.token_save_button.clicked.connect(self._save_token)
+        self.token_check_button = QPushButton("Проверить")
+        self.token_check_button.clicked.connect(self._check_token)
+        row = QHBoxLayout()
+        row.addWidget(self.token_input, 1)
+        row.addWidget(self.token_save_button)
+        row.addWidget(self.token_check_button)
+        content.addLayout(row)
+        self.token_status = self._hint("")
+        content.addWidget(self.token_status)
+        layout.addWidget(token_panel)
 
-        for key, title in CATEGORIES:
-            content_layout.addWidget(self._build_category_panel(key, title))
+        panel, content = self._panel()
+        title = QLabel("Локальные папки по умолчанию")
+        title.setObjectName("Section")
+        content.addWidget(title)
+        content.addWidget(self._hint("Пути сохраняются автоматически. Пустое поле — запрос папки через Проводник при отправке."))
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for destination in self.config.destinations if self.config else ():
+            field = QLineEdit(self.local_paths.get(destination.id, ""))
+            field.setClearButtonEnabled(True)
+            field.setPlaceholderText("Папка не задана")
+            field.editingFinished.connect(self._save_paths)
+            button = QPushButton("Обзор…")
+            button.clicked.connect(lambda _, f=field: self._browse(f, save=True))
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            row.addWidget(button)
+            form.addRow(destination.label, row)
+            self.local_inputs[destination.id] = field
+        content.addLayout(form)
 
-        content_layout.addStretch(1)
-        scroll.setWidget(content)
+        self.settings_status = self._hint(self.settings_error)
+        content.addWidget(self.settings_status)
+        content.addWidget(self._hint("Вопросы, форматы и пути на Яндекс.Диске задаются в config.json."))
+        layout.addWidget(panel)
 
+        panel, content = self._panel()
+        title = QLabel("Обновление программы")
+        title.setObjectName("Section")
+        content.addWidget(title)
+        self.version_label = QLabel(f"Установленная версия: {self.app_info.version}" if self.app_info
+                                    else "Версия не задана в config.json.")
+        content.addWidget(self.version_label)
+        self.update_status = self._hint("Проверить наличие новой версии на Яндекс.Диске.")
+        content.addWidget(self.update_status)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setFormat("Ожидание")
+        self.update_progress.hide()
+        content.addWidget(self.update_progress)
+        row = QHBoxLayout()
+        self.update_button = QPushButton("Обновить")
+        self.update_button.setEnabled(self.app_info is not None)
+        self.update_button.clicked.connect(self._check_update)
+        row.addWidget(self.update_button)
+        self.cancel_update_button = QPushButton("Отменить")
+        self.cancel_update_button.setEnabled(False)
+        self.cancel_update_button.clicked.connect(self._cancel_update)
+        row.addWidget(self.cancel_update_button)
+        row.addStretch()
+        content.addLayout(row)
+        layout.addWidget(panel)
+        layout.addStretch()
+        scroll.setWidget(page)
         return scroll
 
-    def _build_category_panel(self, key: str, title: str):
-        panel = QFrame()
-        panel.setObjectName("CategoryPanel")
-        panel.setProperty("state", "idle")
-        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-        panel_layout = QHBoxLayout(panel)
-        panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.setSpacing(0)
-
-        accent = QFrame()
-        accent.setObjectName("CategoryAccent")
-        accent.setFixedWidth(5)
-        accent.setStyleSheet(
-            f"QFrame#CategoryAccent {{ background: {CATEGORY_ACCENTS[key]}; }}"
-        )
-        panel_layout.addWidget(accent)
-
-        grid = QGridLayout()
-        grid.setContentsMargins(18, 16, 18, 16)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(11)
-
-        heading = QHBoxLayout()
-        heading.setSpacing(12)
-
-        icon_label = QLabel()
-        icon_label.setObjectName("CategoryIcon")
-        icon_label.setProperty("category", key)
-        icon_label.setAlignment(Qt.AlignCenter)
-        icon_label.setFixedSize(44, 44)
-        icon_label.setPixmap(
-            self.style().standardIcon(CATEGORY_ICONS[key]).pixmap(QSize(24, 24))
-        )
-
-        title_label = QLabel(title)
-        title_label.setObjectName("CategoryTitle")
-
-        detail_label = QLabel(CATEGORY_DETAILS[key])
-        detail_label.setObjectName("CategoryDetail")
-
-        title_stack = QVBoxLayout()
-        title_stack.setSpacing(2)
-        title_stack.addWidget(title_label)
-        title_stack.addWidget(detail_label)
-
-        heading.addWidget(icon_label)
-        heading.addLayout(title_stack, 1)
-
-        status_label = QLabel("Готово")
-        status_label.setObjectName("StatusBadge")
-        status_label.setProperty("state", "idle")
-        status_label.setAlignment(Qt.AlignCenter)
-        status_label.setMinimumWidth(96)
-
-        local_label = QLabel("Локальная папка")
-        local_label.setObjectName("FieldLabel")
-        local_label.setMinimumWidth(112)
-        local_input = QLineEdit()
-        local_input.setPlaceholderText("Локальная папка")
-        local_input.setMinimumHeight(40)
-        local_input.setClearButtonEnabled(True)
-
-        btn_select = QPushButton("Выбрать")
-        btn_select.setObjectName("SecondaryButton")
-        btn_select.setMinimumWidth(112)
-        btn_select.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
-        btn_select.setIconSize(QSize(18, 18))
-        btn_select.setToolTip("Выбрать локальную папку")
-        btn_select.clicked.connect(lambda _, k=key: self._select_local_path(k))
-
-        yadisk_label = QLabel("Яндекс.Диск")
-        yadisk_label.setObjectName("FieldLabel")
-        yadisk_input = QLineEdit()
-        yadisk_input.setPlaceholderText("Путь на Яндекс.Диске")
-        yadisk_input.setMinimumHeight(40)
-        yadisk_input.setClearButtonEnabled(True)
-
-        btn_upload = QPushButton("Загрузить")
-        btn_upload.setObjectName("PrimaryButton")
-        btn_upload.setMinimumHeight(92)
-        btn_upload.setMinimumWidth(132)
-        btn_upload.setIcon(self.style().standardIcon(QStyle.SP_ArrowUp))
-        btn_upload.setIconSize(QSize(18, 18))
-        btn_upload.setToolTip("Запустить загрузку этой категории")
-        btn_upload.clicked.connect(lambda _, k=key: self._upload_clicked(k))
-
-        grid.addLayout(heading, 0, 0, 1, 3)
-        grid.addWidget(status_label, 0, 3, 1, 1, Qt.AlignRight)
-        grid.addWidget(local_label, 1, 0)
-        grid.addWidget(local_input, 1, 1, 1, 2)
-        grid.addWidget(btn_select, 1, 3)
-        grid.addWidget(yadisk_label, 2, 0)
-        grid.addWidget(yadisk_input, 2, 1, 1, 3)
-        grid.addWidget(btn_upload, 1, 4, 2, 1)
-        grid.setColumnStretch(1, 3)
-        grid.setColumnStretch(2, 2)
-
-        panel_layout.addLayout(grid, 1)
-
-        self.local_inputs[key] = local_input
-        self.yadisk_inputs[key] = yadisk_input
-        self.upload_buttons[key] = btn_upload
-        self.category_panels[key] = panel
-        self.category_status_labels[key] = status_label
-
-        return panel
-
-    def _build_status_panel(self):
-        status = QFrame()
-        status.setObjectName("StatusPanel")
-
-        layout = QVBoxLayout(status)
-        layout.setContentsMargins(22, 16, 22, 16)
-        layout.setSpacing(12)
-
-        top_line = QHBoxLayout()
-        top_line.setSpacing(12)
-
-        status_icon = QLabel()
-        status_icon.setObjectName("StatusIcon")
-        status_icon.setFixedSize(34, 34)
-        status_icon.setAlignment(Qt.AlignCenter)
-        status_icon.setPixmap(
-            self.style().standardIcon(QStyle.SP_BrowserReload).pixmap(QSize(19, 19))
-        )
-
-        self.current_state_label = QLabel("Ожидание")
-        self.current_state_label.setObjectName("CurrentState")
-
-        self.current_detail_label = QLabel("Готов к загрузке")
-        self.current_detail_label.setObjectName("MutedText")
-        self.current_detail_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
-        state_stack = QVBoxLayout()
-        state_stack.setSpacing(1)
-        state_stack.addWidget(self.current_state_label)
-        state_stack.addWidget(self.current_detail_label)
-
-        top_line.addWidget(status_icon)
-        top_line.addLayout(state_stack, 1)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setObjectName("MainProgress")
-        self.progress_bar.setMinimum(0)
-        self.progress_bar.setMaximum(100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("Ожидание загрузки…")
-
-        layout.addLayout(top_line)
-        layout.addWidget(self.progress_bar)
-
-        return status
-
-    def _apply_styles(self):
-        self.setStyleSheet("""
-            QWidget {
-                color: #20242a;
-                font-family: "Segoe UI", "Arial", sans-serif;
-                font-size: 14px;
-                letter-spacing: 0;
-            }
-
-            QWidget#AppRoot {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #111317,
-                    stop: 0.52 #191b20,
-                    stop: 1 #202025
-                );
-            }
-
-            QWidget#Workspace {
-                background: transparent;
-            }
-
-            QLabel {
-                background: transparent;
-            }
-
-            QFrame#Sidebar {
-                background: #15181d;
-                border: 1px solid #2a3038;
-                border-radius: 8px;
-            }
-
-            QLabel#BrandIcon {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #1fb7a6,
-                    stop: 1 #2f6fed
-                );
-                color: #ffffff;
-                border-radius: 8px;
-                font-size: 16px;
-                font-weight: 900;
-            }
-
-            QLabel#SidebarTitle {
-                color: #f7fafc;
-                font-size: 18px;
-                font-weight: 800;
-            }
-
-            QLabel#SidebarSubtitle,
-            QLabel#SidebarFooter {
-                color: #9ea8b5;
-                font-size: 13px;
-                font-weight: 600;
-            }
-
-            QLabel#SidebarFooter {
-                background: #101216;
-                border: 1px solid #2a3038;
-                border-radius: 8px;
-                padding: 10px;
-            }
-
-            QFrame#SidebarPanel {
-                background: #101216;
-                border: 1px solid #2a3038;
-                border-radius: 8px;
-            }
-
-            QLabel#SidebarLabel,
-            QLabel#CounterLabel {
-                color: #8994a2;
-                font-size: 12px;
-                font-weight: 700;
-            }
-
-            QLabel#SidebarMetric,
-            QLabel#CounterValue {
-                color: #f7fafc;
-                font-size: 22px;
-                font-weight: 800;
-            }
-
-            QFrame#Header,
-            QFrame#StatusPanel,
-            QFrame#TokenPanel,
-            QFrame#CategoryPanel {
-                background: #fbfcfe;
-                border: 1px solid #dce2ea;
-                border-radius: 8px;
-            }
-
-            QFrame#Header {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 0,
-                    stop: 0 #f7fbff,
-                    stop: 0.52 #ffffff,
-                    stop: 1 #fff7ed
-                );
-            }
-
-            QFrame#StatusPanel {
-                background: #f7f9fc;
-            }
-
-            QFrame#TokenPanel {
-                background: #fbfcfe;
-            }
-
-            QFrame#CategoryPanel[state="active"] {
-                border-color: #14b8a6;
-                background: #f3fffd;
-            }
-
-            QFrame#CategoryPanel[state="waiting"] {
-                border-color: #f59e0b;
-                background: #fffaf0;
-            }
-
-            QFrame#CategoryPanel[state="success"] {
-                border-color: #22c55e;
-                background: #f4fff8;
-            }
-
-            QFrame#CategoryPanel[state="error"] {
-                border-color: #ef4444;
-                background: #fff7f7;
-            }
-
-            QFrame#CategoryPanel[state="cancelled"] {
-                border-color: #64748b;
-                background: #f8fafc;
-            }
-
-            QScrollArea#CategoryScroll,
-            QWidget#CategoryContent {
-                background: transparent;
-                border: none;
-            }
-
-            QLabel#AppTitle {
-                color: #141820;
-                font-size: 28px;
-                font-weight: 800;
-            }
-
-            QLabel#HeaderBadge {
-                background: #111827;
-                color: #ffffff;
-                border-radius: 8px;
-                padding: 8px 14px;
-                font-size: 13px;
-                font-weight: 800;
-            }
-
-            QLabel#CategoryTitle {
-                color: #171b22;
-                font-size: 16px;
-                font-weight: 800;
-            }
-
-            QLabel#CategoryDetail {
-                color: #6b7280;
-                font-size: 12px;
-                font-weight: 600;
-            }
-
-            QLabel#CategoryIcon {
-                border-radius: 8px;
-                border: 1px solid rgba(255, 255, 255, 0.55);
-            }
-
-            QLabel#CategoryIcon[category="processed_photos"] {
-                background: #ccfbf1;
-            }
-
-            QLabel#CategoryIcon[category="raw_photos"] {
-                background: #fef3c7;
-            }
-
-            QLabel#CategoryIcon[category="processed_video"] {
-                background: #dbeafe;
-            }
-
-            QLabel#CategoryIcon[category="raw_video"] {
-                background: #ffedd5;
-            }
-
-            QLabel#CurrentState {
-                color: #141820;
-                font-size: 16px;
-                font-weight: 800;
-            }
-
-            QLabel#MutedText {
-                color: #697381;
-            }
-
-            QLabel#FieldLabel {
-                color: #4b5563;
-                font-size: 13px;
-                font-weight: 800;
-            }
-
-            QLabel#StatusBadge {
-                background: #eef2f7;
-                color: #4b5563;
-                border: 1px solid #d8dee8;
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-size: 12px;
-                font-weight: 800;
-            }
-
-            QLabel#TokenStatusBadge {
-                background: #eef2f7;
-                color: #4b5563;
-                border: 1px solid #d8dee8;
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-size: 12px;
-                font-weight: 800;
-            }
-
-            QLabel#TokenStatusBadge[state="saved"],
-            QLabel#TokenStatusBadge[state="valid"] {
-                background: #dcfce7;
-                color: #166534;
-                border-color: #9ee6b7;
-            }
-
-            QLabel#TokenStatusBadge[state="checking"] {
-                background: #e0f2fe;
-                color: #075985;
-                border-color: #bae6fd;
-            }
-
-            QLabel#TokenStatusBadge[state="error"] {
-                background: #fee2e2;
-                color: #991b1b;
-                border-color: #fecaca;
-            }
-
-            QLabel#StatusBadge[state="active"] {
-                background: #ccfbf1;
-                color: #0f766e;
-                border-color: #8be3d6;
-            }
-
-            QLabel#StatusBadge[state="success"] {
-                background: #dcfce7;
-                color: #166534;
-                border-color: #9ee6b7;
-            }
-
-            QLabel#StatusBadge[state="error"] {
-                background: #fee2e2;
-                color: #991b1b;
-                border-color: #fecaca;
-            }
-
-            QLabel#StatusBadge[state="waiting"] {
-                background: #fef3c7;
-                color: #92400e;
-                border-color: #fde68a;
-            }
-
-            QLabel#StatusBadge[state="cancelled"] {
-                background: #e2e8f0;
-                color: #334155;
-                border-color: #cbd5e1;
-            }
-
-            QLabel#StatusIcon {
-                background: #e0f2fe;
-                border: 1px solid #bae6fd;
-                border-radius: 8px;
-            }
-
-            QLineEdit {
-                background: #ffffff;
-                border: 1px solid #cfd8e3;
-                border-radius: 6px;
-                padding: 8px 11px;
-                color: #111827;
-                selection-background-color: #14b8a6;
-            }
-
-            QLineEdit:focus {
-                border-color: #14b8a6;
-                background: #fcfffe;
-            }
-
-            QPushButton {
-                background: #ffffff;
-                border: 1px solid #cfd8e3;
-                border-radius: 6px;
-                padding: 9px 13px;
-                font-weight: 800;
-                color: #1f2937;
-            }
-
-            QPushButton:hover {
-                background: #f3f7fb;
-                border-color: #aab7c7;
-            }
-
-            QPushButton:pressed {
-                background: #e8eef6;
-            }
-
-            QPushButton:disabled {
-                background: #edf1f5;
-                color: #9aa5b1;
-                border-color: #dce2ea;
-            }
-
-            QPushButton#SidebarButton {
-                background: #20252d;
-                border: 1px solid #343c48;
-                color: #f7fafc;
-                text-align: left;
-                padding-left: 12px;
-            }
-
-            QPushButton#SidebarButton:hover {
-                background: #2a3140;
-                border-color: #425066;
-            }
-
-            QPushButton#SidebarButton:pressed {
-                background: #171b22;
-            }
-
-            QPushButton#PrimaryButton {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #14b8a6,
-                    stop: 1 #2563eb
-                );
-                color: #ffffff;
-                border: none;
-            }
-
-            QPushButton#PrimaryButton:hover {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #0d9488,
-                    stop: 1 #1d4ed8
-                );
-            }
-
-            QPushButton#PrimaryButton:pressed {
-                background: #0f766e;
-            }
-
-            QPushButton#PrimaryButton:disabled {
-                background: #a9b8c9;
-                color: #eef4fb;
-            }
-
-            QProgressBar#MainProgress {
-                background: #e2e8f0;
-                border: none;
-                border-radius: 8px;
-                color: #111827;
-                height: 18px;
-                text-align: center;
-                font-size: 12px;
-                font-weight: 800;
-            }
-
-            QProgressBar#MainProgress::chunk {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 0,
-                    stop: 0 #14b8a6,
-                    stop: 0.55 #22c55e,
-                    stop: 1 #3b82f6
-                );
-                border-radius: 8px;
-            }
-
-            QScrollBar:vertical {
-                background: transparent;
-                width: 10px;
-                margin: 2px 0 2px 0;
-            }
-
-            QScrollBar::handle:vertical {
-                background: #8d99a8;
-                border-radius: 5px;
-                min-height: 36px;
-            }
-
-            QScrollBar::handle:vertical:hover {
-                background: #6f7c8d;
-            }
-
-            QToolTip {
-                background: #111827;
-                color: #ffffff;
-                border: 1px solid #374151;
-                border-radius: 6px;
-                padding: 6px;
-            }
-
-            QScrollBar::add-line:vertical,
-            QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-
-            QScrollBar::add-page:vertical,
-            QScrollBar::sub-page:vertical {
-                background: transparent;
-            }
-        """)
-
-    # ==================================================================
-    # Токен
-    # ==================================================================
-
-    def _load_token_from_env(self):
-        token = self.env_service.load_token()
-        if not self.token_input:
-            return
-
-        self.token_input.setText(token)
-        self.token_input.setCursorPosition(0)
-
-        if token:
-            self._set_token_status("saved", "Токен загружен")
-        else:
-            self._set_token_status("empty", "Токен не задан")
-
-    def _save_token(self):
-        token = self.token_input.text().strip()
-        if not token:
-            self._set_token_status("error", "Токен не задан")
-            QMessageBox.warning(
-                self,
-                "Токен не задан",
-                "Введите OAuth-токен Яндекс.Диска."
-            )
-            return
-
-        try:
-            env_path = self.env_service.save_token(token)
-        except Exception as exc:
-            self._set_token_status("error", "Ошибка")
-            QMessageBox.critical(
-                self,
-                "Ошибка сохранения",
-                f"Не удалось сохранить токен в .env:\n{exc}"
-            )
-            return
-
-        self._set_token_status("saved", "Токен сохранён")
-        self.current_state_label.setText("Токен сохранён")
-        self.current_detail_label.setText(env_path.as_posix())
-        QMessageBox.information(
-            self,
-            "Успех",
-            "Токен Яндекс.Диска сохранён в файл .env."
-        )
-
-    def _check_yadisk_connection(self):
-        token = self.token_input.text().strip()
-        if not token:
-            self._set_token_status("error", "Токен не задан")
-            QMessageBox.warning(
-                self,
-                "Токен не задан",
-                "Введите OAuth-токен Яндекс.Диска."
-            )
-            return
-
-        self._set_token_status("checking", "Проверка")
-        self.current_state_label.setText("Проверка соединения")
-        self.current_detail_label.setText("Яндекс.Диск")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-
-        try:
-            is_valid = self.env_service.check_token(token)
-        except Exception as exc:
-            error_message = str(exc) or exc.__class__.__name__
-            self._set_token_status("error", "Ошибка")
-            self.current_state_label.setText("Ошибка соединения")
-            self.current_detail_label.setText(error_message.splitlines()[0])
-            QMessageBox.critical(
-                self,
-                "Ошибка соединения",
-                f"Не удалось проверить соединение с Яндекс.Диском:\n{error_message}"
-            )
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if is_valid:
-            self._set_token_status("valid", "Соединение есть")
-            self.current_state_label.setText("Соединение есть")
-            self.current_detail_label.setText("Токен Яндекс.Диска действителен")
-            QMessageBox.information(
-                self,
-                "Соединение есть",
-                "Токен Яндекс.Диска действителен."
-            )
-            return
-
-        self._set_token_status("error", "Неверный токен")
-        self.current_state_label.setText("Неверный токен")
-        self.current_detail_label.setText("Яндекс.Диск отклонил токен")
-        QMessageBox.warning(
-            self,
-            "Неверный токен",
-            "Яндекс.Диск отклонил указанный токен."
-        )
-
-    # ==================================================================
-    # Пути
-    # ==================================================================
-
-    def _init_final_yadisk_paths(self):
-        """
-        Формирует итоговые пути Яндекс.Диска (с датой)
-        ОДИН РАЗ при запуске приложения.
-        """
-        yadisk_paths = self.config.get("yadisk_paths", {})
-
-        for category, base_path in yadisk_paths.items():
-            if not base_path or not isinstance(base_path, str):
-                continue
-
-            self.final_yadisk_paths[category] = build_yadisk_path(
-                base_path=base_path,
-                category=category,
-                now=self.app_start_time
-            )
-
-    def _load_paths_from_config(self):
-        """
-        Заполняет поля при запуске.
-        """
-        # Локальные пути
-        for category, path in self.config.get("local_paths", {}).items():
-            if category in self.local_inputs:
-                line_edit = self.local_inputs[category]
-                line_edit.setText(path or "")
-                line_edit.setCursorPosition(0)
-
-        # Пути Яндекс.Диска — УЖЕ С ДАТОЙ
-        for category, final_path in self.final_yadisk_paths.items():
-            if category in self.yadisk_inputs:
-                line_edit = self.yadisk_inputs[category]
-                line_edit.setText(final_path)
-                line_edit.setCursorPosition(0)
+    def _browse(self, field, save=False):
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку с файлами", field.text())
+        if selected:
+            field.setText(selected)
+            if save:
+                self._save_paths()
 
     def _save_paths(self):
-        """
-        Сохраняет пути в config.json.
+        if self.settings_error or not self.config:
+            return False
+        paths = {**self.local_paths, **{key: field.text().strip() for key, field in self.local_inputs.items()}}
+        if paths == self.local_paths:
+            return True
+        try:
+            self.config_service.save_local_paths(paths)
+        except OSError as exc:
+            self.settings_status.setText(f"Не удалось сохранить пути: {exc}")
+            return False
+        self.local_paths = paths
+        self.settings_status.setText("Пути сохранены.")
+        return True
 
-        - локальные пути — полностью
-        - пути Яндекс.Диска — ТОЛЬКО базовые (2 папки)
-        """
+    def _save_token(self):
+        try:
+            self.env_service.save_token(self.token_input.text())
+            self.token_status.setText("Токен сохранён.")
+        except (OSError, ValueError) as exc:
+            self.token_status.setText(str(exc))
 
-        local_paths = {
-            k: self.local_inputs[k].text().strip()
-            for k in self.local_inputs
-        }
+    def _check_token(self):
+        token = self.token_input.text().strip()
+        if not token:
+            self.token_status.setText("Введите токен.")
+            return
+        self.token_check_button.setEnabled(False)
+        self.update_button.setEnabled(False)
+        self.token_status.setText("Проверка соединения…")
+        self._token_check = TokenCheck(self.env_service, token, self)
+        self._token_check.result.connect(self._token_result)
+        self._token_check.finished.connect(self._token_check_finished)
+        self._token_check.start()
 
-        yadisk_paths = {}
-        for k in self.yadisk_inputs:
-            full_path = self.yadisk_inputs[k].text().strip()
-            base_path = self._extract_base_yadisk_path(full_path)
-            yadisk_paths[k] = base_path
+    def _token_result(self, valid, error):
+        self.token_status.setText(error or ("Соединение установлено." if valid else "Неверный токен."))
 
-        data = {
-            "local_paths": local_paths,
-            "yadisk_paths": yadisk_paths,
-        }
+    def _token_check_finished(self):
+        self.token_check_button.setEnabled(True)
+        self.update_button.setEnabled(self.app_info is not None and self._update_thread is None)
+        self._token_check.deleteLater()
+        self._token_check = None
 
-        self.config_service.save(data)
+    def _set_update_busy(self, busy):
+        self.update_button.setEnabled(not busy and self.app_info is not None and self._token_check is None)
+        self.cancel_update_button.setEnabled(busy)
+        self.send_button.setEnabled(not busy and not self.upload_in_progress and self.config is not None)
+        self.token_check_button.setEnabled(not busy)
+        self.token_save_button.setEnabled(not busy)
 
-        QMessageBox.information(
-            self,
-            "Успех",
-            "Локальные пути сохранены.\n"
-            "Базовые пути Яндекс.Диска обновлены."
-        )
+    def _check_update(self):
+        if not self.app_info or self._update_thread is not None or self.upload_in_progress:
+            return
+        token = self.env_service.load_token()
+        if not token:
+            self.update_status.setText("Сначала введите и сохраните токен Яндекс.Диска.")
+            return
+        self.update_progress.show()
+        self.update_progress.setRange(0, 0)
+        self.update_status.setText("Проверка версии на Яндекс.Диске…")
+        self._start_update_thread(UpdateService(self.app_info, token))
 
-    def _show_help(self):
-        """
-        Показывает окно со справкой.
-        """
-        dialog = HelpDialog(self)
-        dialog.exec_()
+    def _start_update_thread(self, service, release=None):
+        self._set_update_busy(True)
+        self._update_thread = UpdateThread(service, release, self)
+        self._update_thread.progress.connect(self._update_progress_changed)
+        self._update_thread.finished.connect(self._update_finished)
+        self._update_thread.start()
 
-    def _extract_base_yadisk_path(self, full_path: str) -> str:
-        """
-        Из полного пути Яндекс.Диска оставляет
-        только первые две папки после корня.
+    def _update_progress_changed(self, phase, done, total):
+        if not self.cancel_update_button.isEnabled():
+            return
+        percent = min(100, done * 100 // total) if total else 0
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(percent)
+        self.update_progress.setFormat(f"{phase}: %p%")
+        self.update_status.setText(phase)
 
-        /a/b/c/d -> /a/b
-        """
-        if not full_path:
-            return ""
+    def _cancel_update(self):
+        if self._update_thread is not None:
+            self._update_thread.cancel()
+            self.cancel_update_button.setEnabled(False)
+            self.update_status.setText("Отмена обновления…")
 
-        # Нормализуем как POSIX
-        path = PurePosixPath(full_path)
-
-        parts = path.parts  # ('/', 'Медиатека', 'Богослужения', ...)
-
-        # Нужно минимум: / + 2 папки
-        if len(parts) < 3:
-            return full_path
-
-        return str(PurePosixPath(parts[0], parts[1], parts[2]))
-
-    # ==================================================================
-    # Загрузка
-    # ==================================================================
-
-    def _upload_clicked(self, category: str):
-        """
-        Обработчик кнопки «Отправить».
-
-        Локальный путь:
-        - берётся ТОЛЬКО из поля GUI
-        - из config.json НЕ используется НИКОГДА
-        """
-        if self.upload_in_progress:
-            QMessageBox.warning(
-                self,
-                "Загрузка уже выполняется",
-                "Дождитесь завершения текущей загрузки.\n"
-                "Новые папки в очередь не добавляются."
-            )
+    def _update_finished(self):
+        worker = self._update_thread
+        self._update_thread = None
+        value, error, cancelled = worker.value, worker.error, worker.cancelled
+        service, was_download = worker.service, worker.release is not None
+        worker.deleteLater()
+        self._set_update_busy(False)
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setFormat("Ожидание")
+        if cancelled:
+            self.update_status.setText("Обновление отменено.")
+            return
+        if error:
+            self.update_status.setText(f"Ошибка обновления: {error}")
+            QMessageBox.warning(self, "Обновление", error)
+            return
+        if not was_download:
+            if value.version == self.app_info.version:
+                self.update_status.setText("Установлена актуальная версия.")
+                self.update_progress.setValue(100)
+                self.update_progress.setFormat("Актуальная версия")
+                QMessageBox.information(self, "Обновление", "Установлена актуальная версия.")
+                return
+            if not is_frozen_windows():
+                self.update_status.setText(f"На диске версия {value.version}. Установка доступна в Windows EXE-сборке.")
+                return
+            answer = QMessageBox.question(self, "Обновление",
+                f"Установлена версия {self.app_info.version}, на Яндекс.Диске — {value.version}.\n"
+                "Скачать и установить эту версию? Программа будет перезапущена.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if answer != QMessageBox.Yes:
+                self.update_status.setText("Обновление отменено.")
+                return
+            self.update_status.setText("Подготовка скачивания…")
+            self._start_update_thread(service, value)
             return
 
-        # 🔹 1. ЛОКАЛЬНЫЙ ПУТЬ — ТОЛЬКО ИЗ ПОЛЯ
-        local_path = self.local_inputs[category].text().strip()
+        # No executable is modified inside the running GUI process.
+        try:
+            if not self._save_paths():
+                raise UpdateError("Сначала устраните ошибку сохранения локальных путей.")
+            service.launch_install(value)
+        except Exception as exc:
+            shutil.rmtree(value.work_dir, ignore_errors=True)
+            self.update_status.setText(f"Не удалось запустить установщик: {exc}")
+            QMessageBox.warning(self, "Обновление", self.update_status.text())
+            return
+        self._update_installing = True
+        self.update_status.setText("Архив скачан. Запущена установка…")
+        self.update_progress.setValue(100)
+        self.update_progress.setFormat("Запуск установщика")
+        self.close()
 
-        ok, error_message = PathValidator.validate_local_directory(local_path)
-        if not ok:
-            self._set_category_state(category, "error", "Ошибка")
-            self.current_state_label.setText("Ошибка ввода")
-            self.current_detail_label.setText(error_message)
-            QMessageBox.critical(
-                self,
-                "Ошибка",
-                error_message
-            )
+    def _choose_destination(self):
+        node = self.config.root
+        while isinstance(node, Question):
+            labels = [option.label for option in node.options]
+            label, ok = QInputDialog.getItem(self, "Тип файлов", node.question, labels, 0, False)
+            if not ok:
+                return None
+            node = node.options[labels.index(label)].target
+        return node
+
+    def _choose_date(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Дата загрузки")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Выберите дату для папки на Яндекс.Диске."))
+        calendar = QCalendarWidget()
+        calendar.setLocale(QLocale(QLocale.Russian, QLocale.Russia))
+        calendar.setSelectedDate(QDate.currentDate())
+        calendar.setNavigationBarVisible(True)
+        calendar.setGridVisible(True)
+        calendar.setFirstDayOfWeek(Qt.Monday)
+        layout.addWidget(calendar)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        value = calendar.selectedDate()
+        return date(value.year(), value.month(), value.day())
+
+    def _choose_suffix(self):
+        no_suffix = "Без приписки"
+        options = [no_suffix, *self.config.date_suffixes]
+        while True:
+            text, ok = QInputDialog.getItem(
+                self, "Дополнительное название",
+                "Выберите приписку к дате, введите свою или выберите «Без приписки».",
+                options, 0, True)
+            if not ok:
+                return None
+            try:
+                return validate_suffix("" if text == no_suffix else text)
+            except ConfigError as exc:
+                QMessageBox.warning(self, "Приписка", str(exc))
+
+    def _upload_clicked(self):
+        if self.upload_in_progress or self._update_thread is not None or self._update_installing or not self.config:
+            return
+        if not self.env_service.load_token():
+            self.tabs.setCurrentIndex(1)
+            self.token_status.setText("Сначала введите и сохраните токен Яндекс.Диска.")
             return
 
-        # 🔹 2. ПУТЬ НА ЯНДЕКС.ДИСКЕ (поле)
-        yadisk_path = self.yadisk_inputs[category].text().strip()
-
-        if not yadisk_path:
-            self._set_category_state(category, "error", "Ошибка")
-            self.current_state_label.setText("Ошибка ввода")
-            self.current_detail_label.setText("Не указан путь на Яндекс.Диске")
-            QMessageBox.critical(
-                self,
-                "Ошибка",
-                "Не указан путь для загрузки на Яндекс.Диск."
-            )
+        destination = self._choose_destination()
+        if destination is None:
+            return
+        selected_date = self._choose_date()
+        if selected_date is None:
+            return
+        suffix = self._choose_suffix()
+        if suffix is None:
             return
 
-        # 🔹 3. СОЗДАЁМ ЗАДАЧУ
-        task = UploadTask(
-            local_path=Path(local_path),
-            yadisk_path=yadisk_path,
-            category=category
-        )
-
-        self.upload_in_progress = True
-        self._set_upload_controls_enabled(False)
-        self._set_category_state(category, "waiting", "Подготовка")
-        self.current_state_label.setText("Подготовка")
-        self.current_detail_label.setText(get_category_label(category))
-        self.progress_bar.setMaximum(100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("Подготовка загрузки…")
-
-        self.upload_queue.add_task(task)
-        self.upload_signals.task_added.emit(task)
-
-    # ==================================================================
-    # Сигналы
-    # ==================================================================
-
-    def on_task_started(self, task):
-        self.upload_in_progress = True
-        self._set_upload_controls_enabled(False)
-        self._set_category_state(task.category, "active", "Загрузка")
-        self.current_state_label.setText("Загрузка")
-        self.current_detail_label.setText(get_category_label(task.category))
-        self.progress_bar.setValue(0)
-        self.progress_bar.setMaximum(100)
-        self.progress_bar.setFormat(
-            f"Загрузка: {get_category_label(task.category)} (%p%)"
-        )
-
-    def on_task_progress(self, task, uploaded, total):
-        if total == 0:
-            return
-
-        self.progress_bar.setMaximum(total)
-        self.progress_bar.setValue(uploaded)
-
-        percent = int(uploaded / total * 100)
-        self.current_state_label.setText(f"Загрузка {percent}%")
-        self.current_detail_label.setText(
-            f"{get_category_label(task.category)} · "
-            f"{self._format_size(uploaded)} / {self._format_size(total)}"
-        )
-        self.progress_bar.setFormat(
-            f"{get_category_label(task.category)}: {percent}% "
-            f"({self._format_size(uploaded)} / {self._format_size(total)})"
-        )
-
-    def on_task_finished(self, task):
-        self.progress_bar.setValue(self.progress_bar.maximum())
-        self.progress_bar.setFormat("Загрузка завершена")
-        self._set_category_state(task.category, "success", "Завершено")
-        self.current_state_label.setText("Готово")
-        self.current_detail_label.setText(get_category_label(task.category))
-        self._finish_current_upload()
-
-        QMessageBox.information(
-            self,
-            "Готово",
-            f"Загрузка категории «{get_category_label(task.category)}» успешно завершена."
-        )
-
-    def on_task_error(self, task, message):
-        self.progress_bar.setFormat("Ошибка загрузки")
-        self._set_category_state(task.category, "error", "Ошибка")
-        self.current_state_label.setText("Ошибка")
-        self.current_detail_label.setText(message.splitlines()[0])
-        self._finish_current_upload()
-
-        QMessageBox.critical(
-            self,
-            "Ошибка загрузки",
-            f"Категория: {get_category_label(task.category)}\n\n{message}"
-        )
-
-    def on_task_cancelled(self, task):
-        self.progress_bar.setFormat("Загрузка прервана")
-        self._set_category_state(task.category, "cancelled", "Прервано")
-        self.current_state_label.setText("Прервано")
-        self.current_detail_label.setText(get_category_label(task.category))
-        self._finish_current_upload()
-
-    # ==================================================================
-    # Закрытие
-    # ==================================================================
-
-    def closeEvent(self, event):
-        if self.upload_in_progress:
-            reply = QMessageBox.question(
-                self,
-                "Загрузка выполняется",
-                "Загрузка файлов ещё не завершена.\n"
-                "Прервать загрузку и выйти?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                event.ignore()
+        # A manually supplied path overrides the saved default for this run.
+        folder = self.source_input.text().strip()
+        if not folder:
+            folder = self.local_inputs[destination.id].text().strip()
+        if folder:
+            valid, message = PathValidator.validate_local_directory(folder)
+            if not valid:
+                QMessageBox.warning(self, "Папка недоступна", message)
+                folder = ""
+        if not folder:
+            folder = QFileDialog.getExistingDirectory(self, f"Выберите папку: {destination.label}")
+            if not folder:
                 return
 
-        self._shutdown_upload_system()
+        remote = destination.resolve_path(selected_date, suffix)
+        task = UploadTask(Path(folder), remote, destination.id, destination.label, destination.extensions)
+        self.upload_in_progress = True
+        self._set_busy(True)
+        self.current_state_label.setText("Подготовка")
+        self.current_detail_label.setText(f"{destination.label} → {remote}")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("Поиск файлов…")
+        self.upload_worker.prepare()
+        self.upload_queue.add_task(task)
+
+    def _set_busy(self, busy):
+        self.send_button.setEnabled(not busy and self.config is not None)
+        self.source_input.setEnabled(not busy)
+        self.browse_button.setEnabled(not busy)
+        self.tabs.setTabEnabled(1, not busy)
+        self.cancel_button.setEnabled(busy)
+
+    def _cancel_upload(self):
+        self.upload_worker.cancel()
+        self.cancel_button.setEnabled(False)
+        self.current_state_label.setText("Отмена загрузки…")
+
+    def on_task_started(self, task):
+        if not self._closing and self.cancel_button.isEnabled():
+            self.current_state_label.setText("Подготовка загрузки")
+
+    def on_task_progress(self, task, uploaded, total):
+        if self._closing or not self.cancel_button.isEnabled():
+            return
+        percent = min(99, uploaded * 100 // total) if total else 0
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(percent)
+        self.progress_bar.setFormat(f"{percent}%")
+        self.current_state_label.setText("Загрузка")
+        self.current_detail_label.setText(
+            f"{task.label} · {self._format_size(uploaded)} / {self._format_size(total)}")
+
+    def _finish(self, state, detail, success=False):
+        self.upload_in_progress = False
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100 if success else 0)
+        self.progress_bar.setFormat(state)
+        self.current_state_label.setText(state)
+        self.current_detail_label.setText(detail)
+        if not self._closing:
+            self._set_busy(False)
+
+    def on_task_finished(self, task):
+        result = task.result
+        detail = f"Загружено: {result.uploaded}. Уже на диске (пропущено): {result.skipped}."
+        self._finish("Загрузка завершена", detail, True)
+        if not self._closing:
+            QMessageBox.information(self, "Готово", f"{detail}\n\nПуть: {task.yadisk_path}")
+
+    def on_task_error(self, task, message):
+        self._finish("Загрузка не завершена", message.splitlines()[0])
+        if not self._closing:
+            QMessageBox.warning(self, task.label, message)
+
+    def on_task_cancelled(self, task):
+        self._finish("Загрузка отменена", "Уже загруженные файлы оставлены на Яндекс.Диске.")
+
+    def closeEvent(self, event):
+        if self._update_thread is not None:
+            QMessageBox.information(self, "Обновление", "Дождитесь окончания обновления или нажмите «Отменить».")
+            event.ignore()
+            return
+        if self._token_check is not None:
+            QMessageBox.information(self, "Проверка токена", "Дождитесь окончания проверки соединения.")
+            event.ignore()
+            return
+        if self.upload_thread.isRunning():
+            if self._closing:
+                event.ignore()
+                return
+            if self.upload_in_progress and QMessageBox.question(
+                self, "Загрузка выполняется", "Прервать загрузку и выйти?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._save_paths()
+            self._closing = True
+            self.setEnabled(False)
+            self.current_state_label.setText("Завершение работы…")
+            self.upload_worker.stop()
+            self.upload_queue.clear()
+            self.upload_thread.quit()
+            # Do not destroy a running QThread (e.g. while a request times out).
+            event.ignore()
+            return
         event.accept()
 
-    def _shutdown_upload_system(self):
-        if self.upload_worker:
-            self.upload_worker.stop()
-        self.upload_queue.clear()
-        self._finish_current_upload()
-        if self.upload_thread:
-            self.upload_thread.quit()
-            self.upload_thread.wait(3000)
+    def _thread_finished(self):
+        if self._closing:
+            self.close()
 
-    # ==================================================================
-    # Вспомогательные
-    # ==================================================================
-
-    def _select_local_path(self, key):
-        path = QFileDialog.getExistingDirectory(self, "Выберите папку")
-        if path:
-            self.local_inputs[key].setText(path)
-            self.local_inputs[key].setCursorPosition(0)
-            self._set_category_state(key, "idle", "Готово")
-            self.current_state_label.setText("Папка выбрана")
-            self.current_detail_label.setText(get_category_label(key))
-
-    def _set_upload_controls_enabled(self, enabled: bool):
-        for button in self.upload_buttons.values():
-            button.setEnabled(enabled)
-
-    def _finish_current_upload(self):
-        self.upload_in_progress = False
-        self._set_upload_controls_enabled(True)
-
-    def _set_category_state(self, category: str, state: str, text: str):
-        panel = self.category_panels.get(category)
-        badge = self.category_status_labels.get(category)
-
-        if panel:
-            panel.setProperty("state", state)
-            self._refresh_widget_style(panel)
-
-        if badge:
-            badge.setText(text)
-            badge.setProperty("state", state)
-            self._refresh_widget_style(badge)
-
-    def _set_token_status(self, state: str, text: str):
-        if not self.token_status_label:
-            return
-
-        self.token_status_label.setText(text)
-        self.token_status_label.setProperty("state", state)
-        self._refresh_widget_style(self.token_status_label)
-
-    def _refresh_widget_style(self, widget):
-        widget.style().unpolish(widget)
-        widget.style().polish(widget)
-        widget.update()
-
-    def _format_size(self, size: int) -> str:
-        if size < 1024:
-            return f"{size} Б"
-        if size < 1024 * 1024:
-            return f"{size / 1024:.1f} КБ"
-        if size < 1024 * 1024 * 1024:
-            return f"{size / (1024 * 1024):.1f} МБ"
-        return f"{size / (1024 * 1024 * 1024):.1f} ГБ"
+    @staticmethod
+    def _format_size(value):
+        size = float(value)
+        for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+            if size < 1024 or unit == "ТБ":
+                return f"{size:.1f} {unit}"
+            size /= 1024

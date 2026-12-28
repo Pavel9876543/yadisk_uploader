@@ -23,6 +23,7 @@ echo Building %APP_NAME%...
   --hidden-import=pygame ^
   --hidden-import=matplotlib ^
   --add-data "app/config/config.json;config" ^
+  --add-data "app/updater/install_update.ps1;updater" ^
   app/main.py
 if errorlevel 1 exit /b 1
 

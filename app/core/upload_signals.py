@@ -30,8 +30,8 @@ class UploadSignals(QObject):
     # 🔹 Прогресс
     task_progress = pyqtSignal(
         object,     # UploadTask
-        int,        # bytes_uploaded
-        int         # total_bytes
+        object,     # bytes_uploaded
+        object      # total_bytes
     )
 
     # 🔹 Служебные / лог

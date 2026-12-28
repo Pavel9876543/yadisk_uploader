@@ -1,148 +1,198 @@
-"""
-Клиент для работы с Яндекс.Диском.
-Создаёт папки при необходимости и загружает файлы.
-"""
+"""One-folder upload with bounded parallelism and streamed file bodies."""
 
+import io
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from typing import Callable
 
 import yadisk
 
+from core.file_selection import NoMatchingFiles, UploadCancelled, select_files
+from core.upload_task import UploadResult
 from services.env_service import EnvService
+from utils.error_translator import translate_exception
+from utils.logger import logger
 
 
-class UploadCancelled(RuntimeError):
-    """Raised when the user asks to stop the current upload."""
+MAX_PARALLEL_UPLOADS = 4
+
+
+class ProgressFile(io.BufferedReader):
+    """Report streamed bytes without loading a large file into memory."""
+
+    def __init__(self, path, progress, check_cancel):
+        super().__init__(open(path, "rb", buffering=0))
+        self._progress = progress
+        self._check_cancel = check_cancel
+
+    def read(self, size=-1):
+        self._check_cancel()
+        chunk = super().read(size)
+        self._progress(self.tell())
+        return chunk
+
+    def readinto(self, buffer):
+        self._check_cancel()
+        count = super().readinto(buffer)
+        self._progress(self.tell())
+        return count
 
 
 class YadiskClient:
-    """
-    Клиент Яндекс.Диска.
-    Используется в UploadWorker.
-    """
-
-    def __init__(self, token: str | None = None) -> None:
+    def __init__(self, token: str | None = None, *, disk_factory=None) -> None:
         token = (token or EnvService().load_token()).strip()
-
-        if not token:
+        if not token and disk_factory is None:
             raise RuntimeError("Не найден токен Яндекс.Диска (.env)")
 
+        self._disk_factory = disk_factory or (lambda: yadisk.YaDisk(
+            token=token, default_args={"timeout": (15, 60), "n_retries": 2, "retry_interval": 2}))
+        self.disk = self._disk_factory()
         try:
-            self.disk = yadisk.YaDisk(token=token)
-
             if not self.disk.check_token():
                 raise RuntimeError("Неверный токен Яндекс.Диска")
+        except Exception:
+            self.disk.close()
+            raise
 
-        except Exception as exc:
-            # ❗ ВАЖНО: всё приводим к RuntimeError
-            raise RuntimeError(str(exc)) from exc
+    def close(self):
+        self.disk.close()
 
-    def _normalize_yadisk_path(self, yadisk_path: str) -> str:
-        path = yadisk_path.strip().rstrip("/")
-        if not path:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def ensure_path(self, yadisk_path: str, known: set[str] | None = None,
+                    check_cancel=lambda: None) -> str:
+        path = "/" + yadisk_path.strip().strip("/")
+        if not yadisk_path.strip():
             raise RuntimeError("Не указан путь на Яндекс.Диске")
-        if not path.startswith("/"):
-            path = "/" + path
+        known = known if known is not None else set()
+        current = ""
+        for part in PurePosixPath(path).parts[1:]:
+            check_cancel()
+            current += "/" + part
+            if current not in known:
+                if not self.disk.exists(current):
+                    try:
+                        self.disk.mkdir(current)
+                    except yadisk.exceptions.PathExistsError:
+                        # Another client may have created the same folder.
+                        pass
+                known.add(current)
         return path
 
-    def ensure_path(self, yadisk_path: str) -> str:
-        try:
-            path = self._normalize_yadisk_path(yadisk_path)
+    def upload_folder(self, local_folder: Path, yadisk_folder: str, on_progress=None,
+                      on_skip=None, should_cancel: Callable[[], bool] | None = None,
+                      *, extensions: tuple[str, ...] | None = None,
+                      files: list[Path] | None = None, max_workers: int = MAX_PARALLEL_UPLOADS) -> UploadResult:
+        def check_cancel():
+            if should_cancel and should_cancel():
+                raise UploadCancelled("Загрузка прервана пользователем")
 
-            parts = path.split("/")[1:]
-            current_path = ""
+        if files is None:
+            files = select_files(local_folder, extensions, should_cancel)
+        if not files:
+            raise NoMatchingFiles("В данной папке не найдены файлы подходящего формата.")
+        check_cancel()
 
-            for part in parts:
-                current_path += f"/{part}"
-                if not self.disk.exists(current_path):
-                    self.disk.mkdir(current_path)
+        sizes = {file: file.stat().st_size for file in files}
+        total = sum(sizes.values())
+        known = set()
+        targets = {file: f"{yadisk_folder.rstrip('/')}/{file.relative_to(local_folder).as_posix()}"
+                   for file in files}
+        # Create each parent once before workers start; avoid concurrent mkdir races.
+        for parent in sorted({str(PurePosixPath(target).parent) for target in targets.values()}):
+            self.ensure_path(parent, known, check_cancel)
 
-            return path
+        active_progress = {}
+        completed_bytes = 0
+        last_report = 0.0
+        lock = threading.Lock()
+        uploaded = skipped = 0
+        failed = []
+        local = threading.local()
+        sessions = []
 
-        except Exception as exc:
-            raise RuntimeError(
-                f"Не удалось создать папку на Яндекс.Диске:\n{yadisk_path}"
-            ) from exc
+        def report(file, count, complete=False):
+            nonlocal last_report, completed_bytes
+            with lock:
+                if complete:
+                    active_progress.pop(file, None)
+                    completed_bytes += sizes[file]
+                else:
+                    active_progress[file] = min(count, sizes[file])
+                now = monotonic()
+                if on_progress and (complete or now - last_report >= 0.1):
+                    last_report = now
+                    on_progress(completed_bytes + sum(active_progress.values()), total)
 
-    def upload_file(self, local_file: Path, target_path: str) -> bool:
-        """
-        Загружает файл, если он не существует на Яндекс.Диске.
-
-        Возвращает:
-        - True  — файл загружен
-        - False — файл уже существует (пропущен)
-        """
-        try:
-            if self.disk.exists(target_path):
+        def transfer(file):
+            check_cancel()
+            if not hasattr(local, "disk"):
+                local.disk = self._disk_factory()
+                with lock:
+                    sessions.append(local.disk)
+            disk = local.disk
+            target = targets[file]
+            if disk.exists(target):
                 return False
-
-            self.disk.upload(
-                local_file.as_posix(),
-                target_path,
-                overwrite=False
-            )
+            check_cancel()
+            with ProgressFile(file, lambda count: report(file, count), check_cancel) as stream:
+                try:
+                    # Seekable stream allows SDK retries; timeout is per network operation,
+                    # not a limit on the duration of a whole multi-gigabyte upload.
+                    disk.upload(stream, target, overwrite=False, timeout=(15, 180),
+                                n_retries=2, retry_interval=2, spoof_user_agent=False)
+                except yadisk.exceptions.PathExistsError:
+                    # The prior attempt may have completed before its response was lost,
+                    # or the remote file was created concurrently. Never overwrite.
+                    return False
             return True
 
-        except Exception as exc:
-            raise RuntimeError(
-                f"Ошибка загрузки файла:\n{local_file.name}"
-            ) from exc
+        executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="disk-upload")
+        remaining = iter(files)
+        pending = {}
 
-    def _target_path(
-        self,
-        local_folder: Path,
-        local_file: Path,
-        yadisk_folder: str
-    ) -> str:
-        relative_path = local_file.relative_to(local_folder).as_posix()
-        return f"{yadisk_folder.rstrip('/')}/{relative_path}"
+        def schedule():
+            if should_cancel and should_cancel():
+                return
+            file = next(remaining, None)
+            if file is not None:
+                pending[executor.submit(transfer, file)] = file
 
-    def upload_folder(
-        self,
-        local_folder: Path,
-        yadisk_folder: str,
-        on_progress=None,
-        on_skip=None,
-        should_cancel: Callable[[], bool] | None = None
-    ) -> None:
-        """
-        Загружает папку целиком.
-        Пропускает файлы, которые уже существуют на Яндекс.Диске.
-        Сохраняет структуру вложенных подпапок.
-        """
         try:
-            yadisk_folder = self.ensure_path(yadisk_folder)
+            for _ in range(max_workers):
+                schedule()
+            while pending:
+                check_cancel()
+                done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for future in done:
+                    file = pending.pop(future)
+                    try:
+                        if future.result():
+                            uploaded += 1
+                        else:
+                            skipped += 1
+                            if on_skip:
+                                on_skip(file)
+                    except UploadCancelled:
+                        raise
+                    except Exception as exc:
+                        detail = translate_exception(exc)
+                        failed.append((file.relative_to(local_folder).as_posix(), detail))
+                        # Do not stop other independent files because one file failed.
+                        logger.warning("Ошибка загрузки %s: %s", file.name, detail)
+                    report(file, sizes[file], complete=True)
+                    schedule()
+            check_cancel()
+        finally:
+            # Await running transfers before reporting completion / allowing another folder.
+            executor.shutdown(wait=True, cancel_futures=True)
+            for disk in sessions:
+                disk.close()
 
-            files = [
-                f for f in local_folder.rglob("*")
-                if f.is_file()
-            ]
-
-            total_bytes = sum(f.stat().st_size for f in files)
-            uploaded_bytes = 0
-
-            for file in files:
-                if should_cancel and should_cancel():
-                    raise UploadCancelled("Загрузка прервана пользователем")
-
-                file_size = file.stat().st_size
-                target_path = self._target_path(
-                    local_folder,
-                    file,
-                    yadisk_folder
-                )
-                target_folder = str(PurePosixPath(target_path).parent)
-                self.ensure_path(target_folder)
-
-                uploaded = self.upload_file(file, target_path)
-
-                if not uploaded:
-                    if on_skip:
-                        on_skip(file)
-
-                uploaded_bytes += file_size
-                if on_progress:
-                    on_progress(uploaded_bytes, total_bytes)
-
-        except Exception:
-            raise
+        return UploadResult(uploaded, skipped, tuple(failed))

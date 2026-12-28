@@ -1,62 +1,212 @@
+"""Tracked routing rules and separate, machine-local source-folder preferences."""
+
 import json
+import os
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
+from string import Formatter
+import re
 
 from utils.logger import logger
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "config.json"
 
-DEFAULT_CONFIG = {
-    "local_paths": {
-        "processed_photos": "",
-        "raw_photos": "",
-        "processed_video": "",
-        "raw_video": "",
-    },
-    "yadisk_paths": {
-        "processed_photos": "/Медиатека/Богослужения",
-        "raw_photos": "/Медиатека/Богослужения",
-        "processed_video": "/Медиатека/Богослужения",
-        "raw_video": "/Медиатека/Богослужения",
-    }
-}
+
+def user_data_dir() -> Path:
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "YadiskUploader"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "yadisk_uploader"
 
 
-def _default_config():
-    return {
-        "local_paths": DEFAULT_CONFIG["local_paths"].copy(),
-        "yadisk_paths": DEFAULT_CONFIG["yadisk_paths"].copy(),
-    }
+class ConfigError(ValueError):
+    """Invalid routing configuration; never silently upload to a fallback destination."""
+
+
+@dataclass(frozen=True)
+class Destination:
+    id: str
+    label: str
+    yadisk_path: str
+    extensions: tuple[str, ...]
+
+    def resolve_path(self, selected_date: date, suffix: str = "", *, today: date | None = None) -> str:
+        suffix = validate_suffix(suffix)
+        today = today or date.today()
+        date_value = selected_date.strftime("%Y.%m.%d")
+        if suffix:
+            date_value += " " + suffix
+        return self.yadisk_path.format(R=today.strftime("%Y"),
+                                       year=selected_date.strftime("%Y"), date=date_value)
+
+
+@dataclass(frozen=True)
+class Question:
+    question: str
+    options: tuple["Option", ...]
+
+
+@dataclass(frozen=True)
+class Option:
+    label: str
+    target: Destination | Question
+
+
+@dataclass(frozen=True)
+class AppInfo:
+    name: str
+    version: str
+    update_path: str
+
+
+@dataclass(frozen=True)
+class RoutingConfig:
+    root: Question
+    destinations: tuple[Destination, ...]
+    date_suffixes: tuple[str, ...]
+    app: AppInfo | None = None
+
+
+def _text(data, key):
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"Поле «{key}» должно быть непустой строкой.")
+    return value.strip()
+
+
+def validate_suffix(value: str) -> str:
+    value = value.strip()
+    if any(char in '/\\<>:"|?*' or ord(char) < 32 for char in value) or value in (".", ".."):
+        raise ConfigError("Приписка не должна содержать разделители пути и запрещённые символы.")
+    return value
+
+
+def valid_windows_name(value: str) -> bool:
+    # Applies both to program names and every component extracted from a ZIP.
+    if not value or value in (".", "..") or value[-1] in ". ":
+        return False
+    if any(ord(char) < 32 or char in '/\\<>:"|?*' for char in value):
+        return False
+    stem = value.split(".", 1)[0].rstrip(" ").upper()
+    return stem not in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                        *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def parse_app_info(data) -> AppInfo:
+    if not isinstance(data, dict):
+        raise ConfigError("app должен быть объектом JSON.")
+    name = _text(data, "name")
+    version = _text(data, "version")
+    path = _text(data, "update_path")
+    if len(name) > 100 or not valid_windows_name(name) or name.lower().endswith(".exe"):
+        raise ConfigError("app.name: укажите допустимое имя программы без .exe.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", version):
+        raise ConfigError("app.version: укажите версию, например 1.0.0.")
+    if not path.startswith("/") or "\\" in path or any(p in (".", "..") for p in path.split("/")):
+        raise ConfigError("app.update_path: укажите путь от корня Яндекс.Диска, начиная с /.")
+    return AppInfo(name, version, path.rstrip("/") or "/")
+
+
+def parse_routing(data) -> RoutingConfig:
+    destinations = {}
+
+    def parse_question(node):
+        if not isinstance(node, dict):
+            raise ConfigError("Вопрос должен быть объектом JSON.")
+        question = _text(node, "question")
+        options = node.get("options")
+        if not isinstance(options, list) or not options:
+            raise ConfigError(f"У вопроса «{question}» нет вариантов ответа.")
+        parsed = []
+        labels = set()
+        for option in options:
+            if not isinstance(option, dict):
+                raise ConfigError(f"Некорректный ответ на вопрос «{question}».")
+            label = _text(option, "label")
+            if label in labels:
+                raise ConfigError(f"Повторяющийся вариант «{label}» в вопросе «{question}».")
+            labels.add(label)
+            if "options" in option or "question" in option:
+                if any(key in option for key in ("id", "extensions", "yadisk_path")):
+                    raise ConfigError(f"«{label}»: у промежуточного вопроса не должно быть параметров загрузки.")
+                target = parse_question(option)
+            else:
+                identifier = _text(option, "id")
+                if identifier in destinations:
+                    raise ConfigError(f"Повторяющийся id: {identifier}.")
+                path = _text(option, "yadisk_path")
+                if not path.startswith("/") or "\\" in path or any(p in (".", "..") for p in path.split("/")):
+                    raise ConfigError(f"«{label}»: путь должен начинаться с / и вести от корня Яндекс.Диска.")
+                try:
+                    for _, field, spec, conversion in Formatter().parse(path):
+                        if field is not None and (field not in ("R", "year", "date") or spec or conversion):
+                            raise ConfigError(f"«{label}»: в пути разрешены только {{R}}, {{year}} и {{date}}.")
+                except ValueError as exc:
+                    raise ConfigError(f"«{label}»: некорректный шаблон пути: {exc}") from exc
+                extensions = option.get("extensions")
+                if not isinstance(extensions, list) or not extensions:
+                    raise ConfigError(f"«{label}»: укажите список расширений файлов.")
+                normalized = []
+                for item in extensions:
+                    if not isinstance(item, str):
+                        raise ConfigError(f"«{label}»: расширение должно быть строкой.")
+                    ext = "." + item.strip().lower().lstrip(".")
+                    if len(ext) < 2 or not ext[1:].isalnum():
+                        raise ConfigError(f"«{label}»: некорректное расширение {item!r}.")
+                    if ext not in normalized:
+                        normalized.append(ext)
+                target = Destination(identifier, label, path, tuple(normalized))
+                destinations[identifier] = target
+            parsed.append(Option(label, target))
+        return Question(question, tuple(parsed))
+
+    root = parse_question(data)
+    suffixes = data.get("date_suffixes", [])
+    if not isinstance(suffixes, list) or not all(isinstance(item, str) for item in suffixes):
+        raise ConfigError("date_suffixes должен быть списком строк.")
+    suffixes = tuple(dict.fromkeys(validate_suffix(item) for item in suffixes if item.strip()))
+    return RoutingConfig(root, tuple(destinations.values()), suffixes,
+                         parse_app_info(data["app"]) if "app" in data else None)
 
 
 class ConfigService:
-    def load(self):
-        if not CONFIG_PATH.exists():
-            return _default_config()
+    def __init__(self, config_path=None, settings_path=None):
+        self.config_path = Path(config_path) if config_path is not None else CONFIG_PATH
+        self.settings_path = Path(settings_path) if settings_path is not None else user_data_dir() / "local_paths.json"
 
+    def load(self) -> RoutingConfig:
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Не удалось прочитать config.json: %s", exc)
-            return _default_config()
+            with self.config_path.open(encoding="utf-8-sig") as file:
+                return parse_routing(json.load(file))
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ConfigError(f"Не удалось прочитать {self.config_path}: {exc}") from exc
 
-        if not isinstance(data, dict):
-            logger.error("Некорректный config.json: корневой объект не является словарём")
-            return _default_config()
+    def load_local_paths(self) -> dict[str, str]:
+        try:
+            with self.settings_path.open(encoding="utf-8") as file:
+                data = json.load(file)
+            if not isinstance(data, dict):
+                raise ValueError("Ожидался JSON-объект")
+            return {key: value for key, value in data.items() if isinstance(value, str)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Не удалось прочитать локальные пути: %s", exc)
+            raise ConfigError(f"Не удалось прочитать локальные пути: {exc}") from exc
 
-        config = _default_config()
-
-        local_paths = data.get("local_paths")
-        if isinstance(local_paths, dict):
-            config["local_paths"].update(local_paths)
-
-        yadisk_paths = data.get("yadisk_paths")
-        if isinstance(yadisk_paths, dict):
-            config["yadisk_paths"].update(yadisk_paths)
-
-        return config
-
-    def save(self, data):
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+    def save_local_paths(self, paths: dict[str, str]) -> None:
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic replacement; an interruption must not corrupt previous preferences.
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.settings_path.parent,
+                                             delete=False) as file:
+                tmp_path = Path(file.name)
+                json.dump(paths, file, ensure_ascii=False, indent=2)
+                file.write("\n")
+            os.replace(tmp_path, self.settings_path)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
