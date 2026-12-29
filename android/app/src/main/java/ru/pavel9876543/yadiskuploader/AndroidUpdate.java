@@ -30,6 +30,12 @@ final class AndroidUpdate {
         if(lines.size()==2){if(!lines.get(1).matches("(?i)sha256=[a-f0-9]{64}"))throw new IOException("Некорректная контрольная сумма");hash=lines.get(1).substring(7).toLowerCase(Locale.ROOT);}
         return new Release(lines.get(0),hash);
     }
+    static byte[][] certificates(android.content.pm.Signature[] signatures){
+        if(signatures==null)return null;
+        byte[][] result=new byte[signatures.length][];
+        for(int i=0;i<signatures.length;i++)result[i]=signatures[i].toByteArray();
+        return result;
+    }
     final AppConfig config;final DiskClient disk;
     AndroidUpdate(AppConfig config,DiskClient disk){this.config=config;this.disk=disk;}
     Release check()throws Exception{return parse(disk.read(config.updatePath+"/"+config.name+"_android_version.txt",4096));}
@@ -48,10 +54,21 @@ final class AndroidUpdate {
                 if(!release.sha256.equals(hex.toString()))throw new IOException("Контрольная сумма APK не совпадает");
             }
             PackageManager pm=context.getPackageManager();
-            PackageInfo incoming=pm.getPackageArchiveInfo(part.getAbsolutePath(),0);
-            PackageInfo installed=pm.getPackageInfo(context.getPackageName(),0);
+            int flags=Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES;
+            PackageInfo incoming=pm.getPackageArchiveInfo(part.getAbsolutePath(),flags);
+            PackageInfo installed=pm.getPackageInfo(context.getPackageName(),flags);
             if(incoming==null||!context.getPackageName().equals(incoming.packageName)||!release.version.equals(incoming.versionName))
                 throw new IOException("Имя пакета или версия APK не соответствует обновлению");
+            byte[][] installedSigners,incomingSigners,history=null;
+            if(Build.VERSION.SDK_INT>=28){
+                installedSigners=certificates(installed.signingInfo==null?null:installed.signingInfo.getApkContentsSigners());
+                incomingSigners=certificates(incoming.signingInfo==null?null:incoming.signingInfo.getApkContentsSigners());
+                if(incoming.signingInfo!=null&&!incoming.signingInfo.hasMultipleSigners())history=certificates(incoming.signingInfo.getSigningCertificateHistory());
+            }else{
+                installedSigners=certificates(installed.signatures);incomingSigners=certificates(incoming.signatures);
+            }
+            if(!SignerIdentity.matches(installedSigners,incomingSigners,history))
+                throw new IOException("APK подписан другим ключом. Установить его поверх текущего приложения без удаления невозможно. Нужна сборка с прежним ключом подписи.");
             if(code(incoming)<code(installed))throw new IOException("Android не разрешает установить APK с меньшим versionCode");
             if(target.exists()&&!target.delete())throw new IOException("Не удалось заменить скачанный APK");
             if(!part.renameTo(target))throw new IOException("Не удалось сохранить APK");

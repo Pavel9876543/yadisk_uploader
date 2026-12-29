@@ -163,7 +163,7 @@ public final class MainActivity extends Activity {
         sourceLabel=text("",15,TEXT);add(c,sourceLabel);
         LinearLayout r=row();
         folderButton=button("Папка…",()->pickFolder(PICK_FOLDER,null),false);
-        filesButton=button("Файлы…",this::pickFiles,false);clearButton=button("Очистить",()->{folder=null;files.clear();refresh();},false);
+        filesButton=button("Файлы…",this::pickFiles,false);clearButton=button("Очистить",()->{folder=null;files.clear();releaseUnusedPermissions();refresh();},false);
         weight(r,folderButton);weight(r,filesButton);weight(r,clearButton);add(c,r);
         add(c,text("Если источник не выбран, используется папка по умолчанию для категории.",13,MUTED));
         send=button("Отправить",this::send,true);add(c,send);
@@ -196,6 +196,7 @@ public final class MainActivity extends Activity {
         add(c,text("Папки сохраняются автоматически.",13,MUTED));
 
         c=card("Приписки к датам");
+        if(config!=null)add(c,text("Файл на Яндекс.Диске: "+config.registryPath+"\nПапка должна существовать. Отсутствующий .txt будет создан при сохранении.",13,MUTED));
         Button dateButton=button(registryDate.format(AppConfig.DATE),()->chooseDate(registryDate,day->{
             registryDate=day;registryDraft="";registryStatus="";showTab(1);
             if(config==null)return;
@@ -214,7 +215,7 @@ public final class MainActivity extends Activity {
     }
     void buildServiceData(){
         LinearLayout c=card("JSON конфигурации");
-        add(c,text("Изменения действуют только на этом устройстве. Для общей приписки оставляйте одинаковые app.name и app.update_path в Windows и Android.",13,MUTED));
+        add(c,text("Изменения действуют только на этом устройстве. Для общих приписок укажите одинаковый app.date_suffixes_path в Windows и Android.",13,MUTED));
         if(!configError.isEmpty())add(c,text(configError,14,0xFFB42318));
         jsonInput=new EditText(this);jsonInput.setText(jsonDraft);jsonInput.setTextColor(TEXT);jsonInput.setTypeface(Typeface.MONOSPACE);
         jsonInput.setTextSize(13);jsonInput.setGravity(Gravity.TOP|Gravity.START);
@@ -276,10 +277,10 @@ public final class MainActivity extends Activity {
         busy=true;remoteCancel=new DiskClient.Cancellation();DiskClient.Cancellation cancellation=remoteCancel;refresh();
         executor.execute(()->{
             try{T result=work.run(new DiskClient(token,cancellation));cancellation.check();
-                runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;refresh();complete.accept(result);});
+                runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;refresh();try{complete.accept(result);}catch(Exception e){alert("Операция",message(e));}});
             }catch(Exception e){runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;updatePercent=-2;refresh();
                 if(tab==1){updateStatus="";registryStatus="";refresh();}
-                alert("Яндекс.Диск",cancellation.cancelledForUi()?"Операция отменена.":message(e));});}
+                alert("Яндекс.Диск",UserErrors.message(e,cancellation.cancelledForUi()));});}
         });
     }
     void chooseDate(LocalDate initial,Consumer<LocalDate> result){
@@ -339,45 +340,65 @@ public final class MainActivity extends Activity {
         defaultTargetId=destId;
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
-        startActivityForResult(intent,request);
+        try{startActivityForResult(intent,request);}catch(Exception e){alert("Выбор папки",message(e));}
     }
     void pickFiles(){
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT);intent.setType("*/*");intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivityForResult(intent,PICK_FILES);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try{startActivityForResult(intent,PICK_FILES);}catch(Exception e){alert("Выбор файлов",message(e));}
     }
     void saveDefault(String id,Uri uri){
-        String old=prefs.getString("folder."+id,"");
         if(uri==null)prefs.edit().remove("folder."+id).apply();
         else prefs.edit().putString("folder."+id,uri.toString()).apply();
-        if(!old.isEmpty()&&(uri==null||!old.equals(uri.toString()))){
-            boolean used=false;for(java.util.Map.Entry<String,?> entry:prefs.getAll().entrySet())
-                if(entry.getKey().startsWith("folder.")&&old.equals(entry.getValue()))used=true;
-            if(!used)try{getContentResolver().releasePersistableUriPermission(Uri.parse(old),Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
-        }
+        releaseUnusedPermissions();
+    }
+    void releaseUnusedPermissions(){
+        if(UploadService.state.busy)return;
+        java.util.Set<String> used=new java.util.HashSet<>();
+        if(folder!=null)used.add(folder.toString());
+        for(Uri value:files)used.add(value.toString());
+        for(java.util.Map.Entry<String,?> entry:prefs.getAll().entrySet())
+            if(entry.getKey().startsWith("folder.")&&entry.getValue() instanceof String)used.add((String)entry.getValue());
+        for(android.content.UriPermission permission:getContentResolver().getPersistedUriPermissions())
+            if(permission.isReadPermission()&&!used.contains(permission.getUri().toString()))
+                try{getContentResolver().releasePersistableUriPermission(permission.getUri(),Intent.FLAG_GRANT_READ_URI_PERMISSION);}
+                catch(SecurityException ignored){}
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(request==INSTALL_PERMISSION){if(getPackageManager().canRequestPackageInstalls())openInstaller();else toast("Разрешение на установку не предоставлено");return;}
+        if(request!=PICK_FOLDER&&request!=PICK_FILES&&request!=PICK_DEFAULT)return;
         if(result!=RESULT_OK||data==null){pendingDestinationId=null;pendingRemote=null;defaultTargetId=null;return;}
-        if(request==PICK_DEFAULT&&defaultTargetId!=null&&data.getData()!=null){
-            Uri uri=data.getData();
-            try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);saveDefault(defaultTargetId,uri);showTab(1);}
-            catch(SecurityException e){alert("Папка","Не удалось сохранить доступ к папке.");}
-            defaultTargetId=null;return;
+        try{
+            if(request==PICK_DEFAULT){
+                Uri uri=data.getData();UriAccess.validate(uri);
+                if(defaultTargetId==null)throw new IllegalArgumentException("Категория папки не выбрана. Повторите выбор.");
+                if(!UriAccess.persist(getContentResolver(),uri,data.getFlags()))
+                    throw new SecurityException("Проводник не разрешил постоянный доступ к папке");
+                saveDefault(defaultTargetId,uri);defaultTargetId=null;showTab(1);return;
+            }
+            if(request==PICK_FOLDER){
+                Uri selected=data.getData();UriAccess.validate(selected);
+                if(!android.provider.DocumentsContract.isTreeUri(selected))throw new IllegalArgumentException("Проводник не вернул папку. Повторите выбор.");
+                UriAccess.persist(getContentResolver(),selected,data.getFlags());folder=selected;files.clear();
+            }else{
+                ArrayList<Uri> selected=UriAccess.pickedFiles(data);
+                for(Uri uri:selected)UriAccess.persist(getContentResolver(),uri,data.getFlags());
+                folder=null;files=selected;
+            }
+            releaseUnusedPermissions();
+            if(pendingDestinationId!=null&&pendingRemote!=null){
+                AppConfig.Destination dest=null;
+                if(config!=null)for(AppConfig.Destination d:config.destinations)if(d.id.equals(pendingDestinationId))dest=d;
+                String remote=pendingRemote;pendingDestinationId=null;pendingRemote=null;
+                if(dest==null)throw new IllegalArgumentException("Категория загрузки изменилась. Нажмите «Отправить» заново.");
+                startUpload(dest,remote,folder,new ArrayList<>(files));
+            }else refresh();
+        }catch(Exception e){
+            pendingDestinationId=null;pendingRemote=null;defaultTargetId=null;
+            refresh();alert("Выбор источника",message(e));
         }
-        if(request==PICK_FOLDER){folder=data.getData();files.clear();}
-        else if(request==PICK_FILES){
-            folder=null;files.clear();ClipData clip=data.getClipData();
-            if(clip!=null)for(int i=0;i<clip.getItemCount();i++)files.add(clip.getItemAt(i).getUri());
-            else if(data.getData()!=null)files.add(data.getData());
-        }
-        if(pendingDestinationId!=null&&pendingRemote!=null){
-            AppConfig.Destination dest=null;
-            for(AppConfig.Destination d:config.destinations)if(d.id.equals(pendingDestinationId))dest=d;
-            String remote=pendingRemote;pendingDestinationId=null;pendingRemote=null;
-            if(dest!=null&&(folder!=null||!files.isEmpty()))startUpload(dest,remote,folder,new ArrayList<>(files));
-        }else refresh();
     }
 
     void saveRegistry(){
@@ -458,7 +479,7 @@ public final class MainActivity extends Activity {
             startActivity(intent);
         }catch(Exception e){alert("Установка APK",message(e));}
     }
-    static String message(Throwable e){return e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();}
+    static String message(Throwable e){return UserErrors.message(e);}
     void alert(String title,String message){new AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("ОК",null).show();}
     void toast(String msg){Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();}
     @Override protected void onDestroy(){

@@ -59,6 +59,11 @@ class AppInfo:
     name: str
     version: str
     update_path: str
+    date_suffixes_path: str | None = None
+
+    @property
+    def registry_path(self) -> str:
+        return self.date_suffixes_path or f"{self.update_path.rstrip('/')}/{self.name}_date_suffixes.txt"
 
 
 @dataclass(frozen=True)
@@ -107,7 +112,17 @@ def parse_app_info(data) -> AppInfo:
         raise ConfigError("app.version: укажите версию, например 1.0.0.")
     if not path.startswith("/") or "\\" in path or any(p in (".", "..") for p in path.split("/")):
         raise ConfigError("app.update_path: укажите путь от корня Яндекс.Диска, начиная с /.")
-    return AppInfo(name, version, path.rstrip("/") or "/")
+    registry_path = None
+    if "date_suffixes_path" in data:
+        registry_path = _text(data, "date_suffixes_path")
+        if (not registry_path.startswith("/") or "\\" in registry_path
+                or any(ord(char) < 32 or ord(char) == 127 for char in registry_path)
+                or any(part in (".", "..") for part in registry_path.split("/"))
+                or len(registry_path.rsplit("/", 1)[-1]) <= 4 or not registry_path.lower().endswith(".txt")):
+            raise ConfigError("app.date_suffixes_path: укажите полный путь к текстовому файлу .txt от корня Яндекс.Диска.")
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        raise ConfigError("app.update_path: путь содержит управляющие символы.")
+    return AppInfo(name, version, path.rstrip("/") or "/", registry_path)
 
 
 def parse_routing(data) -> RoutingConfig:

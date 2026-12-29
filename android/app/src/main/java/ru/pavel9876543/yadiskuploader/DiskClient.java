@@ -25,6 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class DiskClient implements DateRegistry.Store {
     private static final String API="https://cloud-api.yandex.net/v1/disk";
     private static final int BUFFER=128*1024;
+    private long operationTimeoutNanos=TimeUnit.MINUTES.toNanos(5);
+    static final class SourceError extends IOException{
+        SourceError(String message,Throwable cause){super(message,cause);}
+    }
     interface Input {InputStream open()throws Exception;}
     interface Progress {void update(long done,long total);}
     static final class Cancelled extends IOException{Cancelled(){super("Операция отменена");}}
@@ -49,6 +53,9 @@ class DiskClient implements DateRegistry.Store {
         }
         static String message(int status){
             switch(status){
+                case 400:return "некорректный запрос или путь";
+                case 408:return "время ожидания истекло";
+                case 423:return "ресурс временно заблокирован";
                 case 401:return "неверный токен";
                 case 403:return "нет прав доступа";
                 case 404:return "путь не найден";
@@ -59,7 +66,7 @@ class DiskClient implements DateRegistry.Store {
                 default:return "HTTP "+status;
             }
         }
-        boolean retryable(){return status==429||status>=500&&status!=507;}
+        boolean retryable(){return status==408||status==423||status==429||status>=500&&status!=507;}
     }
     static final class Meta{
         final long size;final String type;
@@ -128,7 +135,7 @@ class DiskClient implements DateRegistry.Store {
             catch(Cancelled e){throw e;}
             catch(IOException e){
                 cancel.check();
-                if(attempt>=2||e instanceof DiskError&&!((DiskError)e).retryable())throw e;
+                if(attempt>=2||e instanceof SourceError||e instanceof DiskError&&!((DiskError)e).retryable())throw e;
                 for(int waited=0;waited<(attempt+1)*8;waited++){cancel.check();Thread.sleep(250);}
             }
         }
@@ -146,6 +153,11 @@ class DiskClient implements DateRegistry.Store {
         catch(DiskError e){if(e.status==409){
             Meta m=meta(path);if(m!=null&&"dir".equals(m.type))return false;
         }throw e;}
+    }
+    @Override public void requireDir(String path)throws Exception{
+        Meta value=meta(path);
+        if(value==null)throw new IOException("Папка для файла приписок не найдена на Яндекс.Диске: "+path+". Создайте её вручную или исправьте app.date_suffixes_path в JSON.");
+        if(!"dir".equals(value.type))throw new IOException("Вместо папки для приписок найден файл: "+path);
     }
     @Override public void ensureDir(String path)throws Exception{
         String current="";
@@ -171,7 +183,7 @@ class DiskClient implements DateRegistry.Store {
         if(href.isEmpty())return;
         if(!operationLink(href))return; // A synchronous 201 can contain a resource link.
         long started=System.nanoTime();
-        while(System.nanoTime()-started<TimeUnit.MINUTES.toNanos(5)){
+        while(System.nanoTime()-started<operationTimeoutNanos){
             cancel.check();
             JSONObject data=retry(()->api("GET",href,200));
             String status=data.optString("status");
@@ -185,6 +197,20 @@ class DiskClient implements DateRegistry.Store {
     @Override public void remove(String path)throws Exception{
         try{waitOperation(api("DELETE",u("/resources","path",path,"permanently","true"),204,202));}
         catch(DiskError e){if(e.status!=404)throw e;}
+    }
+    DiskClient cleanupClient(){
+        DiskClient cleanup=new DiskClient(token){
+            @Override HttpURLConnection connect(String address,String method,boolean auth)throws Exception{
+                HttpURLConnection c=super.connect(address,method,auth);c.setReadTimeout(15000);return c;
+            }
+        };
+        cleanup.operationTimeoutNanos=TimeUnit.SECONDS.toNanos(15);
+        return cleanup;
+    }
+    @Override public void releaseLock(String path)throws Exception{
+        // Release only our successfully acquired lock, even if the user's main operation was cancelled.
+        boolean interrupted=Thread.interrupted();
+        try{cleanupClient().remove(path);}finally{if(interrupted)Thread.currentThread().interrupt();}
     }
     @Override public void move(String source,String target)throws Exception{
         if(meta(target)!=null)throw new IOException("Путь назначения уже существует");
@@ -210,6 +236,13 @@ class DiskClient implements DateRegistry.Store {
                 api("GET",u("/resources/download","path",path),200);
         return answer.getString("href");
     }
+    InputStream openSource(Input input)throws Exception{
+        try{
+            InputStream source=input.open();
+            if(source==null)throw new SourceError("Исходный файл недоступен. Выберите его заново.",null);
+            return source;
+        }catch(SecurityException|java.io.FileNotFoundException e){throw new SourceError(UserErrors.message(e),e);}
+    }
     boolean upload(String path,long size,Input input,boolean overwrite,Progress progress)throws Exception{
         return retry(()->{
             if(!overwrite){
@@ -223,10 +256,14 @@ class DiskClient implements DateRegistry.Store {
                 connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/octet-stream");
                 if(size>=0)connection.setFixedLengthStreamingMode(size);else connection.setChunkedStreamingMode(BUFFER);
                 long done=0;progress.update(0,size);
-                try(InputStream in=input.open();OutputStream out=connection.getOutputStream()){
-                    if(in==null)throw new IOException("Файл недоступен");
+                try(InputStream in=openSource(input);OutputStream out=connection.getOutputStream()){
                     byte[] buf=new byte[BUFFER];int n;
-                    while((n=in.read(buf))!=-1){cancel.check();out.write(buf,0,n);done+=n;progress.update(done,size);}
+                    while((n=in.read(buf))!=-1){
+                        cancel.check();
+                        if(size>=0&&n>size-done)throw new SourceError("Размер исходного файла изменился. Выберите файл заново.",null);
+                        out.write(buf,0,n);done+=n;progress.update(done,size);
+                    }
+                    if(size>=0&&done!=size)throw new SourceError("Исходный файл прочитан не полностью или его размер изменился. Выберите файл заново.",null);
                 }
                 cancel.check();
                 int status=connection.getResponseCode();

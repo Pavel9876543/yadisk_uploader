@@ -5,7 +5,6 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
@@ -39,18 +38,9 @@ public final class UploadService extends Service {
     static synchronized void start(Context context,Uri folder,ArrayList<Uri> files,
                                    String remote,Set<String> extensions){
         if(state.busy)throw new IllegalStateException("Загрузка уже выполняется");
-        Intent i=new Intent(context,UploadService.class);
-        i.putExtra("folder",folder);i.putParcelableArrayListExtra("files",files);i.putExtra("remote",remote);
-        i.putStringArrayListExtra("extensions",new ArrayList<>(extensions));
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
-        if(folder!=null)i.setClipData(ClipData.newRawUri("folder",folder));
-        else if(!files.isEmpty()){
-            ClipData clip=ClipData.newRawUri("files",files.get(0));
-            for(int x=1;x<files.size();x++)clip.addItem(new ClipData.Item(files.get(x)));
-            i.setClipData(clip);
-        }
+        Intent i=UriAccess.uploadIntent(context,folder,files,remote,extensions);
         state=new State(true,"Подготовка",remote,-1);
-        try{context.startForegroundService(i);}catch(RuntimeException e){state=new State(false,"Ошибка",e.getMessage(),0);throw e;}
+        try{context.startForegroundService(i);}catch(RuntimeException e){state=new State(false,"Ошибка",UserErrors.message(e),0);throw e;}
     }
     @Override public void onCreate(){
         super.onCreate();
@@ -85,19 +75,21 @@ public final class UploadService extends Service {
         if(running)return START_NOT_STICKY;
         running=true;cancellation=new DiskClient.Cancellation();
         try{startForeground(NOTICE,notification(state));}
-        catch(RuntimeException e){running=false;state=new State(false,"Не удалось начать загрузку",e.getMessage(),0);stopSelf(startId);return START_NOT_STICKY;}
+        catch(RuntimeException e){running=false;state=new State(false,"Не удалось начать загрузку",UserErrors.message(e),0);stopSelf(startId);return START_NOT_STICKY;}
         try{
             PowerManager power=getSystemService(PowerManager.class);
             wakeLock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"YadiskUploader:upload");
             wakeLock.setReferenceCounted(false);wakeLock.acquire();
         }catch(Exception ignored){}
-        final Uri folder=intent.getParcelableExtra("folder");
-        final ArrayList<Uri> files=intent.getParcelableArrayListExtra("files");
-        final String remote=intent.getStringExtra("remote");
-        final ArrayList<String> extensions=intent.getStringArrayListExtra("extensions");
         executor.execute(()->{
             State finalState;
             try{
+                Uri folder=intent.getParcelableExtra("folder");
+                ArrayList<Uri> files=intent.getParcelableArrayListExtra("files");
+                String remote=intent.getStringExtra("remote");
+                ArrayList<String> extensions=intent.getStringArrayListExtra("extensions");
+                // Validate even if a stale or malformed internal Intent reaches the service.
+                UriAccess.uploadIntent(this,folder,files,remote,extensions==null?null:new HashSet<>(extensions));
                 DiskClient disk=new DiskClient(MainActivity.token(this),cancellation);
                 List<MediaSelection.Item> items=MediaSelection.scan(getContentResolver(),folder,files==null?new ArrayList<>():files,
                         new HashSet<>(extensions),cancellation);
@@ -112,7 +104,7 @@ public final class UploadService extends Service {
                 else finalState=new State(false,"Есть ошибки",detail+" · Ошибок: "+result.errors.size()+"\n"+String.join("\n",result.errors.subList(0,Math.min(10,result.errors.size()))),0);
             }catch(Exception e){
                 if(cancellation.cancelledForUi())finalState=new State(false,"Загрузка отменена","Завершённые файлы сохранены; незавершённое видео может остаться без расширения",0);
-                else finalState=new State(false,"Загрузка не завершена",e.getMessage()==null?"Неизвестная ошибка":e.getMessage(),0);
+                else finalState=new State(false,"Загрузка не завершена",UserErrors.message(e),0);
             }
             State resultState=finalState;
             mainHandler.post(()->{

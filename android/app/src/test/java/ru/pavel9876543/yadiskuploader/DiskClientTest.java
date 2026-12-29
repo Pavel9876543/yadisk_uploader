@@ -71,4 +71,29 @@ public class DiskClientTest {
         assertThrows(DiskClient.Cancelled.class,()->disk.upload("/photo.jpg",3,()->new ByteArrayInputStream(new byte[]{1,2,3}),false,
                 (done,total)->{if(done>0)disk.cancel.cancel();}));assertTrue(put.closed);
     }
+    @Test public void unreadableSourceIsNotRetriedAsNetworkError()throws Exception{
+        NetworkDisk disk=new NetworkDisk();disk.responses.add(new Connection(200,"{\"href\":\"https://upload.example/file\"}"));
+        Connection put=new Connection(201,"");disk.responses.add(put);
+        assertThrows(DiskClient.SourceError.class,()->disk.upload("/photo.jpg",3,()->{throw new java.io.FileNotFoundException("gone");},false,(a,b)->{}));
+        assertTrue(put.closed);assertEquals(2,disk.requests.size());
+    }
+    @Test public void changedSourceSizeIsRejectedWithoutRetry()throws Exception{
+        for(int actual:List.of(2,4)){
+            NetworkDisk disk=new NetworkDisk();disk.responses.add(new Connection(200,"{\"href\":\"https://upload.example/file\"}"));
+            disk.responses.add(new Connection(201,""));
+            assertThrows(DiskClient.SourceError.class,()->disk.upload("/photo.jpg",3,()->new ByteArrayInputStream(new byte[actual]),false,(a,b)->{}));
+            assertEquals(2,disk.requests.size());
+        }
+    }
+    @Test public void cancellationDoesNotPreventReleasingOurRegistryLock()throws Exception{
+        NetworkDisk cleanup=new NetworkDisk();cleanup.responses.add(new Connection(204,""));
+        DiskClient disk=new DiskClient("test-token"){@Override DiskClient cleanupClient(){return cleanup;}};
+        disk.cancel.cancel();Thread.currentThread().interrupt();
+        try{
+            disk.releaseLock("/Shared/registry.txt.lock");
+            assertTrue(Thread.currentThread().isInterrupted());assertTrue(disk.cancel.cancelledForUi());
+            assertEquals(1,cleanup.requests.size());assertTrue(cleanup.requests.get(0).startsWith("DELETE "));
+        }finally{Thread.interrupted();}
+    }
+
 }

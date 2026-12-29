@@ -1,8 +1,9 @@
 {
   "app": {
     "name": "YadiskUploader",
-    "version": "1.1.1",
-    "update_path": "/Программы/YadiskUploader"
+    "version": "1.1.2",
+    "update_path": "/Программы/YadiskUploader",
+    "date_suffixes_path": "/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt"
   },
   "question": "Какой тип файлов вы отправляете?",
   "options": [
@@ -91,6 +92,6 @@
   "ask_date_suffix": false,
   "android": {
     "application_id": "ru.pavel9876543.yadiskuploader",
-    "version_code": 2
+    "version_code": 3
   }
 }

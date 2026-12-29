@@ -58,17 +58,29 @@ class BoundedBuffer(io.BytesIO):
 class DateSuffixService:
     def __init__(self, app: AppInfo, token: str, *, disk_factory=None):
         self.app = app
-        self.path = f"{app.update_path.rstrip('/')}/{app.name}_date_suffixes.txt"
+        self.path = app.registry_path
         self.lock_path = f"{self.path}.lock"
         self.disk_factory = disk_factory or (lambda: yadisk.YaDisk(
             token=token, default_args={"timeout": (10, 30), "n_retries": 1, "retry_interval": 1}))
 
-    def _read(self, disk):
+    def _require_parent(self, disk):
+        parent = str(PurePosixPath(self.path).parent)
         try:
-            meta = disk.get_meta(self.path, fields=["size"])
+            meta = disk.get_meta(parent, fields=["type"])
+        except yadisk.exceptions.PathNotFoundError as exc:
+            raise SuffixServiceError(
+                f"Папка для приписок не найдена на Яндекс.Диске: {parent}. "
+                "Создайте её вручную или исправьте app.date_suffixes_path в JSON.") from exc
+        if meta.type != "dir":
+            raise SuffixServiceError(f"Вместо папки для приписок найден файл: {parent}.")
+
+    def _read(self, disk):
+        self._require_parent(disk)
+        try:
+            meta = disk.get_meta(self.path, fields=["size", "type"])
         except yadisk.exceptions.PathNotFoundError:
             return {}
-        if not isinstance(meta.size, int) or meta.size > MAX_REGISTRY_BYTES:
+        if meta.type != "file" or not isinstance(meta.size, int) or not 0 <= meta.size <= MAX_REGISTRY_BYTES:
             raise SuffixServiceError("Некорректный размер файла приписок.")
         with BoundedBuffer() as stream:
             # Missing resource after metadata read is a real race/error, not an empty registry.
@@ -86,13 +98,7 @@ class DateSuffixService:
         """Serialize concurrent writes by atomically creating the shared lock directory."""
         suffix = validate_suffix(suffix)
         with self.disk_factory() as disk:
-            current = ""
-            for part in PurePosixPath(self.app.update_path).parts[1:]:
-                current += "/" + part
-                try:
-                    disk.mkdir(current)
-                except yadisk.exceptions.PathExistsError:
-                    pass
+            self._require_parent(disk)
             try:
                 # Do not retry mkdir a second time after an uncertain response: that could
                 # mistake our own existing directory for a lock held by another client.
@@ -109,6 +115,8 @@ class DateSuffixService:
                 with io.BytesIO(serialize_registry(records)) as stream:
                     disk.upload(stream, self.path, overwrite=True, timeout=(10, 30),
                                 spoof_user_agent=False)
+                if self._read(disk) != records:
+                    raise SuffixServiceError(f"Не удалось подтвердить сохранение приписок: {self.path}.")
             except Exception as exc:
                 save_error = exc
                 raise
@@ -121,7 +129,7 @@ class DateSuffixService:
                     if save_error is None:
                         raise SuffixServiceError(
                             "Приписка сохранена, но не удалось снять блокировку файла. "
-                            "Проверьте папку обновлений на Яндекс.Диске.") from exc
+                            f"Проверьте блокировку {self.lock_path} на Яндекс.Диске.") from exc
 
 
     def inspect(self, day, destinations):

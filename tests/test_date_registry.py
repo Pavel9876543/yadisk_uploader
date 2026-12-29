@@ -25,8 +25,9 @@ class FakeDisk:
     def __enter__(self):return self
     def __exit__(self,*args):pass
     def get_meta(self,path,**kwargs):
+        if path in self.dirs:return SimpleNamespace(type="dir", size=0)
         if path not in self.files:raise yadisk.exceptions.PathNotFoundError("missing")
-        return SimpleNamespace(size=len(self.files[path]))
+        return SimpleNamespace(size=len(self.files[path]),type="file")
     def download(self,path,file,**kwargs):file.write(self.files[path])
     def mkdir(self,path,**kwargs):
         if path in self.dirs:raise yadisk.exceptions.PathExistsError("exists")
@@ -105,6 +106,45 @@ class SharedRegistryTest(unittest.TestCase):
         self.service.save(DAY,"Новое")
         with self.assertRaises(SuffixServiceError):self.service.rename(DAY,self.config.destinations,stale)
         self.assertEqual(self.disk.moves,[])
+
+    def test_missing_parent_is_error_and_is_not_created(self):
+        self.disk.dirs.remove("/Программы/YadiskUploader")
+        before=set(self.disk.dirs)
+        with self.assertRaisesRegex(SuffixServiceError, "Папка.*не найдена"):
+            self.service.save(DAY,"Праздник")
+        with self.assertRaises(SuffixServiceError):self.service.lookup(DAY)
+        self.assertEqual(self.disk.dirs,before)
+        self.assertEqual(self.disk.files,{})
+
+    def test_file_instead_of_parent_is_error(self):
+        parent="/Программы/YadiskUploader"
+        self.disk.dirs.remove(parent);self.disk.files[parent]=b"file"
+        with self.assertRaisesRegex(SuffixServiceError,"Вместо папки"):
+            self.service.save(DAY,"Праздник")
+        self.assertNotIn(self.service.lock_path,self.disk.dirs)
+
+    def test_explicit_json_path_is_shared_and_validated(self):
+        from services.config_service import parse_app_info
+        app=parse_app_info({"name":"Uploader","version":"1.0.0","update_path":"/Updates", "date_suffixes_path":"/Shared/Приписки.txt"})
+        service=DateSuffixService(app,"test",disk_factory=lambda:self.disk)
+        self.disk.dirs.add("/Shared")
+        service.save(DAY,"Праздник")
+        self.assertEqual(service.path,"/Shared/Приписки.txt")
+        self.assertEqual(service.lookup(DAY),"Праздник")
+        for path in ("relative.txt","/Shared/","/Shared/.txt","/Shared/../a.txt","/Shared/a.json","/Shared/a\nb.txt"):
+            with self.subTest(path=path),self.assertRaises(ConfigError):
+                parse_app_info({"name":"Uploader","version":"1","update_path":"/Updates","date_suffixes_path":path})
+
+    def test_failed_write_releases_lock(self):
+        with patch.object(self.disk,"upload",side_effect=RuntimeError("write failed")):
+            with self.assertRaisesRegex(RuntimeError,"write failed"):self.service.save(DAY,"Праздник")
+        self.assertNotIn(self.service.lock_path,self.disk.dirs)
+        self.assertNotIn(self.service.path,self.disk.files)
+
+    def test_silently_lost_write_is_not_reported_as_success(self):
+        with patch.object(self.disk,"upload",return_value=None):
+            with self.assertRaises(SuffixServiceError):self.service.save(DAY,"Праздник")
+        self.assertNotIn(self.service.lock_path,self.disk.dirs)
 
 
 class ExplicitFilesTest(unittest.TestCase):

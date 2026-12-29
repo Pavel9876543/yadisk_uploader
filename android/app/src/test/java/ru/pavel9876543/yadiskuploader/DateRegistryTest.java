@@ -23,13 +23,16 @@ public class DateRegistryTest {
         {"id":"video","label":"Видео","yadisk_path":"/Media/{year}/<date>/Видео","extensions":[".mp4"]}],
        "date_suffixes":["Рождество"]}
       """;
-    static final class MemoryStore implements DateRegistry.Store {
+    static class MemoryStore implements DateRegistry.Store {
         final Map<String,byte[]> files=new HashMap<>();
-        final Set<String> dirs=new HashSet<>();
+        final Set<String> dirs=new HashSet<>(Set.of("/","/Updates"));
         final List<String> moves=new ArrayList<>();
         @Override public byte[] read(String path,int max){return files.get(path);}
         @Override public void write(String path,byte[] content){files.put(path,content);}
-        @Override public void ensureDir(String path){dirs.add(path);}
+        @Override public void ensureDir(String path){throw new AssertionError("Registry must never create parent directories");}
+        @Override public void requireDir(String path)throws Exception{
+            if(!dirs.contains(path)||files.containsKey(path))throw new java.io.IOException("Папка не найдена: "+path);
+        }
         @Override public boolean mkdirUnique(String path){return dirs.add(path);}
         @Override public void remove(String path){dirs.remove(path);}
         @Override public Map<String,String> list(String path){
@@ -109,4 +112,43 @@ public class DateRegistryTest {
         assertEquals("1.1.0",release.version);assertEquals("a".repeat(64),release.sha256);
         try{AndroidUpdate.parse("bad version".getBytes(StandardCharsets.UTF_8));fail();}catch(java.io.IOException expected){}
     }
+    @Test public void explicitJsonPathOverridesUpdateFolder()throws Exception{
+        AppConfig config=AppConfig.parse(JSON.replace("\"update_path\":\"/Updates\"", "\"update_path\":\"/Updates\",\"date_suffixes_path\":\"/Shared/Приписки.txt\""));
+        MemoryStore disk=new MemoryStore();disk.dirs.add("/Shared");
+        DateRegistry registry=new DateRegistry(config,disk);registry.save(DAY,"Рождество");
+        assertEquals("/Shared/Приписки.txt",registry.path);
+        assertTrue(disk.files.containsKey(registry.path));assertEquals(1,disk.files.size());
+    }
+    @Test public void missingParentIsAnErrorAndIsNeverCreated()throws Exception{
+        MemoryStore disk=new MemoryStore();disk.dirs.remove("/Updates");
+        DateRegistry registry=new DateRegistry(AppConfig.parse(JSON),disk);
+        assertThrows(java.io.IOException.class,()->registry.save(DAY,"Праздник"));
+        assertThrows(java.io.IOException.class,()->registry.lookup(DAY));
+        assertTrue(disk.files.isEmpty());assertFalse(disk.dirs.contains("/Updates"));
+        assertFalse(disk.dirs.contains(registry.path+".lock"));
+    }
+    @Test public void invalidExplicitRegistryPathIsRejected()throws Exception{
+        for(String path:List.of("relative.txt","/Shared/","/Shared/.txt","/Shared/a.json","/Shared/../a.txt","/Shared/a\nb.txt")){
+            org.json.JSONObject root=new org.json.JSONObject(JSON);
+            root.getJSONObject("app").put("date_suffixes_path",path);
+            assertThrows(path,IllegalArgumentException.class,()->AppConfig.parse(root.toString()));
+        }
+    }
+    @Test public void rootFolderSupportsCreatingTextRegistry()throws Exception{
+        AppConfig config=AppConfig.parse(JSON.replace("/Updates","/"));MemoryStore disk=new MemoryStore();
+        DateRegistry registry=new DateRegistry(config,disk);registry.save(DAY,"Праздник");
+        assertEquals("/YadiskUploader_date_suffixes.txt",registry.path);assertEquals("Праздник",registry.lookup(DAY));
+    }
+    @Test public void failedWriteReleasesLockAndDoesNotReportSuccess()throws Exception{
+        MemoryStore disk=new MemoryStore(){@Override public void write(String path,byte[] content){throw new IllegalStateException("write failed");}};
+        DateRegistry registry=new DateRegistry(AppConfig.parse(JSON),disk);
+        assertThrows(IllegalStateException.class,()->registry.save(DAY,"Праздник"));
+        assertFalse(disk.dirs.contains(registry.path+".lock"));assertTrue(disk.files.isEmpty());
+    }
+    @Test public void silentlyLostWriteFailsReadbackVerification()throws Exception{
+        MemoryStore disk=new MemoryStore(){@Override public void write(String path,byte[] content){}};
+        DateRegistry registry=new DateRegistry(AppConfig.parse(JSON),disk);
+        assertThrows(IllegalStateException.class,()->registry.save(DAY,"Праздник"));assertFalse(disk.dirs.contains(registry.path+".lock"));
+    }
+
 }

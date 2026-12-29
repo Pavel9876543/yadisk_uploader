@@ -42,15 +42,15 @@ final class AppConfig {
         final String question; final List<Option> options;
         Question(String question, List<Option> options) {this.question=question;this.options=options;}
     }
-    final String name, version, updatePath;
+    final String name, version, updatePath, registryPath;
     final Question root;
     final List<Destination> destinations;
     final List<String> presets;
     final boolean askSuffix;
 
-    private AppConfig(String name, String version, String updatePath, Question root,
+    private AppConfig(String name, String version, String updatePath, String registryPath, Question root,
                       List<Destination> destinations, List<String> presets, boolean askSuffix) {
-        this.name=name;this.version=version;this.updatePath=updatePath;this.root=root;
+        this.name=name;this.version=version;this.updatePath=updatePath;this.registryPath=registryPath;this.root=root;
         this.destinations=destinations;this.presets=presets;this.askSuffix=askSuffix;
     }
     static AppConfig parse(String json) throws Exception {
@@ -61,6 +61,12 @@ final class AppConfig {
             throw new IllegalArgumentException("Недопустимое app.name");
         if (!version.matches("[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}")) throw new IllegalArgumentException("Недопустимая версия");
         checkPath(path);
+        String registryPath=app.has("date_suffixes_path")?text(app,"date_suffixes_path"):
+                path.replaceAll("/+$","")+"/"+name+"_date_suffixes.txt";
+        checkPath(registryPath);
+        String registryName=registryPath.substring(registryPath.lastIndexOf('/')+1);
+        if(registryName.length()<=4||!registryName.toLowerCase(Locale.ROOT).endsWith(".txt"))
+            throw new IllegalArgumentException("app.date_suffixes_path: укажите полный путь к текстовому файлу .txt");
         Map<String,Destination> destinations=new LinkedHashMap<>();
         Question root=parseQuestion(data,destinations);
         List<String> presets=new ArrayList<>();
@@ -72,7 +78,7 @@ final class AppConfig {
         }
         Object flag=data.has("ask_date_suffix")?data.get("ask_date_suffix"):false;
         if(!(flag instanceof Boolean))throw new IllegalArgumentException("ask_date_suffix должен быть true или false");
-        return new AppConfig(name,version,path.replaceAll("/+$",""),root,new ArrayList<>(destinations.values()),presets,(Boolean)flag);
+        return new AppConfig(name,version,path.replaceAll("/+$",""),registryPath,root,new ArrayList<>(destinations.values()),presets,(Boolean)flag);
     }
     private static Question parseQuestion(JSONObject node,Map<String,Destination> destinations)throws Exception {
         String question=text(node,"question");
@@ -135,7 +141,8 @@ final class AppConfig {
         return ((String)value).trim();
     }
     static void checkPath(String path){
-        if(!path.startsWith("/") || path.contains("\\"))throw new IllegalArgumentException("Путь должен начинаться с /");
+        if(path==null||!path.startsWith("/") || path.contains("\\"))throw new IllegalArgumentException("Путь должен начинаться с /");
+        for(int i=0;i<path.length();i++)if(Character.isISOControl(path.charAt(i)))throw new IllegalArgumentException("Путь содержит недопустимые управляющие символы");
         for(String part:path.split("/"))if(part.equals(".")||part.equals(".."))throw new IllegalArgumentException("Некорректный путь");
     }
     static String validateSuffix(String s){

@@ -74,7 +74,7 @@ final class UploadEngine {
                                     disk.upload(target,item.size,input,false,fileProgress);
                             return new FileResult(item,uploaded,null);
                         }catch(DiskClient.Cancelled e){throw e;}
-                        catch(Exception e){return new FileResult(item,false,e.getMessage()==null?"Ошибка файла":e.getMessage());}
+                        catch(Exception e){return new FileResult(item,false,UserErrors.message(e));}
                     }));
                 }
                 Future<FileResult> future=completion.poll(250,TimeUnit.MILLISECONDS);

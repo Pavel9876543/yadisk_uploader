@@ -15,8 +15,10 @@ final class DateRegistry {
         byte[] read(String path,int max)throws Exception;
         void write(String path,byte[] content)throws Exception;
         void ensureDir(String path)throws Exception;
+        void requireDir(String path)throws Exception;
         boolean mkdirUnique(String path)throws Exception;
         void remove(String path)throws Exception;
+        default void releaseLock(String path)throws Exception{remove(path);}
         Map<String,String> list(String path)throws Exception;
         void move(String source,String target)throws Exception;
     }
@@ -35,7 +37,7 @@ final class DateRegistry {
     }
     final AppConfig config;final Store store;final String path;
     DateRegistry(AppConfig config,Store store){
-        this.config=config;this.store=store;this.path=config.updatePath+"/"+config.name+"_date_suffixes.txt";
+        this.config=config;this.store=store;this.path=config.registryPath;
     }
     static Map<LocalDate,String> parse(byte[] raw)throws Exception{
         if(raw.length>MAX_BYTES)throw new IllegalArgumentException("Файл приписок слишком большой");
@@ -59,24 +61,33 @@ final class DateRegistry {
         if(bytes.length>MAX_BYTES)throw new IllegalArgumentException("Файл приписок слишком большой");
         return bytes;
     }
+    String parent(){String parent=path.substring(0,path.lastIndexOf('/'));return parent.isEmpty()?"/":parent;}
     Map<LocalDate,String> read()throws Exception{
+        store.requireDir(parent());
         byte[] raw=store.read(path,MAX_BYTES);
-        return raw==null?new TreeMap<>():parse(raw);
+        if(raw==null)return new TreeMap<>();
+        try{return parse(raw);}
+        catch(Exception e){throw new IllegalArgumentException("Некорректный файл приписок: "+path+". "+(e.getMessage()==null?"Проверьте UTF-8, даты и записи":e.getMessage()),e);}
     }
     String lookup(LocalDate day)throws Exception{return read().get(day);}
     void save(LocalDate day,String suffix)throws Exception{
         suffix=AppConfig.validateSuffix(suffix);
-        store.ensureDir(config.updatePath.isEmpty()?"/":config.updatePath);
+        store.requireDir(parent());
         String lock=path+".lock";
         if(!store.mkdirUnique(lock))throw new IllegalStateException("Приписки редактируются с другого устройства. Повторите позже.");
         Exception failure=null;
         try{
             Map<LocalDate,String> data=read();
             if(suffix.isEmpty())data.remove(day);else data.put(day,suffix);
-            store.write(path,encode(data));
+            byte[] expected=encode(data);
+            store.write(path,expected);
+            byte[] saved=store.read(path,MAX_BYTES);
+            if(!java.util.Arrays.equals(expected,saved))throw new IllegalStateException("Не удалось подтвердить сохранение файла приписок. Проверьте файл и повторите попытку: "+path);
         }catch(Exception e){failure=e;throw e;}finally{
-            try{store.remove(lock);}catch(Exception e){
-                if(failure==null)throw new IllegalStateException("Запись сохранена, но не удалось снять блокировку файла.",e);
+            try{store.releaseLock(lock);}catch(Exception e){
+                String warning="Не удалось снять блокировку файла приписок: "+lock+". Проверьте её после завершения всех операций.";
+                if(failure==null)throw new IllegalStateException("Запись сохранена. "+warning,e);
+                failure.addSuppressed(new IllegalStateException(warning,e));
             }
         }
     }
