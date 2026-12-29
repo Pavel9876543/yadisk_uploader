@@ -47,6 +47,27 @@ jobs:
       - name: Run Android tests and assemble Release
         working-directory: android
         run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:publishRelease
+      - name: Show Android test results
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          total = failures = skipped = 0
+          for report in sorted(Path('android/app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml')):
+              suite = ET.parse(report).getroot()
+              count = int(suite.get('tests', 0))
+              failed = int(suite.get('failures', 0)) + int(suite.get('errors', 0))
+              total += count
+              failures += failed
+              skipped += int(suite.get('skipped', 0))
+              print(f"{suite.get('name')}: {count} tests, {failed} failures")
+              for testcase in suite.findall('testcase'):
+                  for failure in list(testcase.findall('failure')) + list(testcase.findall('error')):
+                      print(testcase.get('name'), failure.text)
+          print(f"Android tests: {total}, failures: {failures}, skipped: {skipped}")
+          PYTEST
       - name: Show Android Lint report
         if: always()
         shell: bash
