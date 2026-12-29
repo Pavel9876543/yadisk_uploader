@@ -10,6 +10,7 @@ def signingFile = rootProject.file('keystore.properties')
 android {
     namespace 'ru.pavel9876543.yadiskuploader'
     compileSdk 35
+    buildToolsVersion '35.0.0'
     defaultConfig {
         applicationId sharedConfig.android.application_id
         minSdk 26
@@ -41,7 +42,7 @@ android {
         }
     }
     sourceSets {
-        main.assets.srcDirs += layout.buildDirectory.dir('generated/sharedConfig')
+        main.assets.srcDir(layout.buildDirectory.dir('generated/sharedConfig').get().asFile)
     }
     testOptions {
         unitTests.returnDefaultValues = true
