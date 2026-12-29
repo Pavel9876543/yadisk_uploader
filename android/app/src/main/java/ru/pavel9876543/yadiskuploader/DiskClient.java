@@ -18,9 +18,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-final class DiskClient implements DateRegistry.Store {
+class DiskClient implements DateRegistry.Store {
     private static final String API="https://cloud-api.yandex.net/v1/disk";
     private static final int BUFFER=128*1024;
     interface Input {InputStream open()throws Exception;}
@@ -112,7 +114,10 @@ final class DiskClient implements DateRegistry.Store {
             if(!ok)throw error(c,status);
             if(status==204)return new JSONObject();
             byte[] bytes=readLimit(c.getInputStream(),8*1024*1024);
-            return bytes.length==0?new JSONObject():new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+            JSONObject result=bytes.length==0?new JSONObject():new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+            if(status==202&&!operationLink(result.optString("href","")))
+                throw new IOException("Яндекс.Диск не вернул адрес фоновой операции");
+            return result;
         }finally{close(c);}
     }
     interface Attempt<T>{T run()throws Exception;}
@@ -152,18 +157,27 @@ final class DiskClient implements DateRegistry.Store {
             else if(!"dir".equals(m.type))throw new IOException("Путь занят файлом: "+current);
         }
     }
+    static boolean operationLink(String href){
+        try{
+            URL url=new URL(href);
+            return "https".equalsIgnoreCase(url.getProtocol())&&url.getUserInfo()==null&&
+                    "cloud-api.yandex.net".equalsIgnoreCase(url.getHost())&&
+                    (url.getPort()==-1||url.getPort()==443)&&url.getPath().startsWith("/v1/disk/operations/")&&
+                    url.getPath().length()>"/v1/disk/operations/".length();
+        }catch(Exception e){return false;}
+    }
     private void waitOperation(JSONObject result)throws Exception{
         String href=result.optString("href","");
         if(href.isEmpty())return;
-        URL url=new URL(href);
-        if(!"cloud-api.yandex.net".equalsIgnoreCase(url.getHost())||!url.getPath().startsWith("/v1/disk/operations/"))return;
-        long deadline=System.currentTimeMillis()+300000;
-        while(System.currentTimeMillis()<deadline){
+        if(!operationLink(href))return; // A synchronous 201 can contain a resource link.
+        long started=System.nanoTime();
+        while(System.nanoTime()-started<TimeUnit.MINUTES.toNanos(5)){
             cancel.check();
             JSONObject data=retry(()->api("GET",href,200));
             String status=data.optString("status");
             if("success".equals(status))return;
             if("failed".equals(status))throw new IOException("Операция на Яндекс.Диске завершилась ошибкой");
+            if(!"in-progress".equals(status))throw new IOException("Неизвестный статус операции Яндекс.Диска");
             Thread.sleep(1000);
         }
         throw new IOException("Яндекс.Диск ещё выполняет операцию. Проверьте папку позднее.");
@@ -173,7 +187,7 @@ final class DiskClient implements DateRegistry.Store {
         catch(DiskError e){if(e.status!=404)throw e;}
     }
     @Override public void move(String source,String target)throws Exception{
-        if(meta(target)!=null)throw new IOException("Папка назначения уже существует");
+        if(meta(target)!=null)throw new IOException("Путь назначения уже существует");
         waitOperation(api("POST",u("/resources/move","from",source,"path",target,"overwrite","false","force_async","false"),201,202));
     }
     @Override public Map<String,String> list(String path)throws Exception{
@@ -222,6 +236,47 @@ final class DiskClient implements DateRegistry.Store {
                 }
                 return true;
             }finally{close(connection);}
+        });
+    }
+    boolean uploadVideo(String path,long size,Input input,Progress progress)throws Exception{
+        cancel.check();
+        Meta old=meta(path);
+        if(old!=null){
+            if("file".equals(old.type))return false;
+            throw new IOException("Путь занят папкой: "+path);
+        }
+        // A distinct extensionless name also separates clip.mp4 from clip.mov and existing clip files.
+        String temporary=path.substring(0,path.lastIndexOf('/')+1)+"__yadisk_video_"+UUID.randomUUID();
+        if(meta(temporary)!=null)throw new IOException("Временный путь уже занят: "+temporary);
+        try{
+            final long[] sent={-1};
+            // Retries may replace only this upload's unique temporary file, never the final target.
+            if(!upload(temporary,size,input,true,(done,total)->{sent[0]=done;progress.update(done,total);}))
+                throw new IOException("Не удалось загрузить временный файл");
+            long expected=size>=0?size:sent[0];
+            if(expected<0||sent[0]!=expected)throw new IOException("Неполная загрузка видео");
+            verifyVideo(temporary,expected);
+            cancel.check();
+            // Reconcile a lost move response before retrying: never upload the video twice.
+            retry(()->{
+                if(meta(temporary)==null){verifyVideo(path,expected);return null;}
+                move(temporary,path);return null;
+            });
+            verifyVideo(path,expected);
+            return true;
+        }catch(Cancelled e){throw e;}
+        catch(Exception e){
+            cancel.check();
+            throw new IOException("Видео не завершено. Временный файл без расширения: "+temporary+". "+
+                    (e.getMessage()==null?"Ошибка загрузки или переименования":e.getMessage()),e);
+        }
+    }
+    void verifyVideo(String path,long expected)throws Exception{
+        retry(()->{
+            Meta value=meta(path);
+            if(value==null||!"file".equals(value.type)||value.size!=expected)
+                throw new IOException("Не удалось подтвердить размер видео на Яндекс.Диске: "+path);
+            return null;
         });
     }
     @Override public void write(String path,byte[] content)throws Exception{

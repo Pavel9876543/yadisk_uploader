@@ -111,7 +111,7 @@ public final class UploadService extends Service {
                 if(result.errors.isEmpty())finalState=new State(false,"Загрузка завершена",detail,100);
                 else finalState=new State(false,"Есть ошибки",detail+" · Ошибок: "+result.errors.size()+"\n"+String.join("\n",result.errors.subList(0,Math.min(10,result.errors.size()))),0);
             }catch(Exception e){
-                if(cancellation.cancelledForUi())finalState=new State(false,"Загрузка отменена","Уже отправленные файлы сохранены",0);
+                if(cancellation.cancelledForUi())finalState=new State(false,"Загрузка отменена","Завершённые файлы сохранены; незавершённое видео может остаться без расширения",0);
                 else finalState=new State(false,"Загрузка не завершена",e.getMessage()==null?"Неизвестная ошибка":e.getMessage(),0);
             }
             State resultState=finalState;

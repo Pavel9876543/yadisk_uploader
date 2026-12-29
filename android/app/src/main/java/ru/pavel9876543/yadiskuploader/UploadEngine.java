@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -53,17 +54,24 @@ final class UploadEngine {
         ExecutorService pool=Executors.newFixedThreadPool(4);
         CompletionService<FileResult> completion=new ExecutorCompletionService<>(pool);
         Set<Future<FileResult>> futures=new HashSet<>();
-        Result result=new Result();int submitted=0,finished=0;
+        Result result=new Result();int submitted=0,finished=0;boolean videoRunning=false;
         try{
             while(finished<items.size()){
                 disk.cancel.check();
                 while(submitted<items.size()&&submitted-finished<4){
-                    MediaSelection.Item item=items.get(submitted++);
+                    if(videoRunning)break;
+                    MediaSelection.Item item=items.get(submitted);
+                    boolean video=MediaSelection.isVideo(item.relative);
+                    // A video starts only after all prior photos finish; its rename is part of the task.
+                    if(video&&!futures.isEmpty())break;
+                    submitted++;videoRunning=video;
                     futures.add(completion.submit(()->{
                         try{
-                            boolean uploaded=disk.upload(DateRegistry.join(remote,item.relative),item.size,
-                                    ()->resolver.openInputStream(item.uri),false,
-                                    (done,total)->tracker.update(item,done,false));
+                            String target=DateRegistry.join(remote,item.relative);
+                            DiskClient.Input input=()->resolver.openInputStream(item.uri);
+                            DiskClient.Progress fileProgress=(done,total)->tracker.update(item,done,false);
+                            boolean uploaded=video?disk.uploadVideo(target,item.size,input,fileProgress):
+                                    disk.upload(target,item.size,input,false,fileProgress);
                             return new FileResult(item,uploaded,null);
                         }catch(DiskClient.Cancelled e){throw e;}
                         catch(Exception e){return new FileResult(item,false,e.getMessage()==null?"Ошибка файла":e.getMessage());}
@@ -71,7 +79,14 @@ final class UploadEngine {
                 }
                 Future<FileResult> future=completion.poll(250,TimeUnit.MILLISECONDS);
                 if(future==null)continue;
-                futures.remove(future);FileResult outcome=future.get();finished++;
+                futures.remove(future);FileResult outcome;
+                try{outcome=future.get();}
+                catch(ExecutionException e){
+                    if(e.getCause() instanceof Exception)throw (Exception)e.getCause();
+                    throw e;
+                }
+                finished++;
+                if(MediaSelection.isVideo(outcome.item.relative))videoRunning=false;
                 if(outcome.error!=null)result.errors.add(outcome.item.relative+": "+outcome.error);
                 else if(outcome.uploaded)result.uploaded++;else result.skipped++;
                 tracker.update(outcome.item,outcome.item.size,true);
@@ -81,7 +96,14 @@ final class UploadEngine {
             for(Future<FileResult> f:futures)if(!f.isDone())f.cancel(true);
             pool.shutdownNow();
             // The caller must not start another transfer while a cancelled connection still runs.
-            while(!pool.awaitTermination(1,TimeUnit.SECONDS))disk.cancel.cancel();
+            boolean interrupted=Thread.interrupted();
+            try{
+                while(true){
+                    try{if(pool.awaitTermination(1,TimeUnit.SECONDS))break;}
+                    catch(InterruptedException e){interrupted=true;}
+                    disk.cancel.cancel();
+                }
+            }finally{if(interrupted)Thread.currentThread().interrupt();}
         }
     }
 }

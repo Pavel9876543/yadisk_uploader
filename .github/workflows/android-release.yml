@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/android-release.yml'
+      - 'android/**'
+      - 'app/config/config.json'
 
 permissions:
   contents: read
@@ -44,7 +46,7 @@ jobs:
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=uploadertest\nkeyPassword=%s\n' "$key" "$password" "$password" > android/keystore.properties
       - name: Run Android tests and assemble Release
         working-directory: android
-        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:publishRelease
+        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:publishRelease
       - name: Verify Release APK
         shell: bash
         run: |

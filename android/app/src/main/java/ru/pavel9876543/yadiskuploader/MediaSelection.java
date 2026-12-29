@@ -22,6 +22,10 @@ final class MediaSelection {
         final String id,prefix;
         Dir(String id,String prefix){this.id=id;this.prefix=prefix;}
     }
+    private static final Set<String> VIDEO_EXTENSIONS=new HashSet<>(java.util.Arrays.asList(
+            ".mp4",".mov",".mkv",".avi",".m4v",".mts",".m2ts",".wmv",".webm",
+            ".mpeg",".mpg",".3gp",".mxf",".ts",".3g2",".vob",".ogv",".flv",".m2v"));
+    static boolean isVideo(String name){return accepts(name,VIDEO_EXTENSIONS);}
     static boolean accepts(String name,Set<String> ext){
         int i=name.lastIndexOf('.');
         return i>0&&ext.contains(name.substring(i).toLowerCase(Locale.ROOT));
