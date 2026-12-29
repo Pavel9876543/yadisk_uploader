@@ -1,0 +1,94 @@
+name: Android test Release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-release.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-test-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK
+        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Create temporary test signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          key="$RUNNER_TEMP/yadisk-test-release.jks"
+          keytool -genkeypair -noprompt -keystore "$key" -storepass "$password" -keypass "$password" -alias uploadertest -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=YadiskUploader CI Test Release'
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=uploadertest\nkeyPassword=%s\n' "$key" "$password" "$password" > android/keystore.properties
+      - name: Run Android tests and assemble Release
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:publishRelease
+      - name: Verify Release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(dist/android/*.apk)
+          versions=(dist/android/*_android_version.txt)
+          test "${#apks[@]}" -eq 1
+          test "${#versions[@]}" -eq 1
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "${apks[0]}"
+          unzip -p "${apks[0]}" assets/config.json | cmp app/config/config.json -
+          hash="$(sha256sum "${apks[0]}" | cut -d' ' -f1)"
+          printf 'sha256=%s\n' "$hash" >> "${versions[0]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-test-release
+          path: |
+            dist/android/*.apk
+            dist/android/*_android_version.txt
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-test-release
+          path: dist/android
+      - name: Create GitHub prerelease and upload APK via GitHub API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(dist/android/*.apk)
+          versions=(dist/android/*_android_version.txt)
+          test "${#apks[@]}" -eq 1
+          test "${#versions[@]}" -eq 1
+          version="$(head -n 1 "${versions[0]}")"
+          tag="v${version}-android-test"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite its signing identity."
+            exit 1
+          fi
+          gh release create "$tag" "${apks[0]}" "${versions[0]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "YadiskUploader Android $version — test Release" \
+            --notes "Signed Android Release for installation testing. Built and tested by GitHub Actions. Uses an ephemeral test signing key; do not use this APK for production auto-updates. Production releases must all use the same private signing key."
