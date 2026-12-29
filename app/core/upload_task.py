@@ -28,3 +28,4 @@ class UploadTask:
     status: TaskStatus = TaskStatus.PENDING
     error_message: str | None = None
     result: UploadResult | None = None
+    selected_files: tuple[Path, ...] = ()

@@ -5,7 +5,7 @@ from time import sleep
 
 from PyQt5.QtCore import QObject, pyqtSlot
 
-from .file_selection import NoMatchingFiles, UploadCancelled, select_files
+from .file_selection import NoMatchingFiles, UploadCancelled, select_files, select_explicit_files
 from .upload_task import TaskStatus
 from integrations.yadisk_client import YadiskClient
 from utils.logger import logger
@@ -48,12 +48,13 @@ class UploadWorker(QObject):
             task.status = TaskStatus.IN_PROGRESS
             self.signals.task_started.emit(task)
             # Reject an empty/mismatched folder before any network requests.
-            files = select_files(task.local_path, task.extensions, self.should_cancel)
+            files = (select_explicit_files(task.selected_files, task.extensions, self.should_cancel)
+                     if task.selected_files else select_files(task.local_path, task.extensions, self.should_cancel))
             if self.should_cancel():
                 raise UploadCancelled("Загрузка прервана пользователем")
             with YadiskClient() as client:
                 task.result = client.upload_folder(
-                    task.local_path, task.yadisk_path, files=files,
+                    task.local_path, task.yadisk_path, files=files, flat=bool(task.selected_files),
                     on_progress=lambda done, total: self.signals.task_progress.emit(task, done, total),
                     should_cancel=self.should_cancel,
                 )

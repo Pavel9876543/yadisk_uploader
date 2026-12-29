@@ -18,6 +18,7 @@ from core.upload_worker import UploadWorker
 from services.config_service import ConfigError, ConfigService, Question, validate_suffix
 from services.env_service import EnvService
 from services.path_validator import PathValidator
+from services.date_suffix_service import DateSuffixService, SuffixServiceError
 from services.update_service import UpdateCancelled, UpdateError, UpdateService, is_frozen_windows
 from utils.error_translator import translate_exception
 
@@ -80,6 +81,28 @@ class UpdateThread(QThread):
             self.error = str(exc) if isinstance(exc, UpdateError) else translate_exception(exc)
 
 
+class SuffixThread(QThread):
+    def __init__(self, service, action, day, suffix=None, destinations=(), parent=None):
+        super().__init__(parent)
+        self.service, self.action, self.day, self.suffix = service, action, day, suffix
+        self.destinations = destinations
+        self.value = None
+        self.error = ""
+
+    def run(self):
+        try:
+            if self.action == "lookup":
+                self.value = self.service.lookup(self.day)
+            elif self.action == "inspect":
+                self.value = self.service.inspect(self.day, self.destinations)
+            elif self.action == "rename":
+                self.service.rename(self.day, self.destinations, self.suffix)
+            else:
+                self.service.save(self.day, self.suffix)
+        except Exception as exc:
+            self.error = str(exc) if isinstance(exc, SuffixServiceError) else translate_exception(exc)
+
+
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
@@ -107,6 +130,10 @@ class MainWindow(QWidget):
         self._closing = False
         self._token_check = None
         self._update_thread = None
+        self._suffix_thread = None
+        self._suffix_callback = None
+        self._source_files = ()
+        self.registry_date = date.today()
         self._update_installing = False
         self.app_info = self.config.app if self.config else None
         if self.app_info:
@@ -193,17 +220,21 @@ class MainWindow(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         panel, content = self._panel()
 
-        heading = QLabel("Папка с файлами")
+        heading = QLabel("Папка или отдельные файлы")
         heading.setObjectName("Section")
         content.addWidget(heading)
         self.source_input = QLineEdit()
-        self.source_input.setPlaceholderText("Выберите папку или оставьте поле пустым")
+        self.source_input.setPlaceholderText("Выберите папку или файлы")
+        self.source_input.textChanged.connect(lambda _: setattr(self, "_source_files", ()))
         self.source_input.setClearButtonEnabled(True)
-        self.browse_button = QPushButton("Обзор…")
+        self.browse_button = QPushButton("Папка…")
         self.browse_button.clicked.connect(lambda: self._browse(self.source_input))
         row = QHBoxLayout()
         row.addWidget(self.source_input, 1)
         row.addWidget(self.browse_button)
+        self.files_button = QPushButton("Файлы…")
+        self.files_button.clicked.connect(self._browse_files)
+        row.addWidget(self.files_button)
         content.addLayout(row)
         content.addWidget(self._hint("Если поле пустое, будет использована папка по умолчанию для выбранного типа файлов."))
         self.send_button = QPushButton("Отправить")
@@ -294,6 +325,30 @@ class MainWindow(QWidget):
         layout.addWidget(panel)
 
         panel, content = self._panel()
+        title = QLabel("Приписки к датам на Яндекс.Диске")
+        title.setObjectName("Section")
+        content.addWidget(title)
+        content.addWidget(self._hint("Одна общая приписка на дату для Windows и Android. "
+                                     "Сохранённая приписка автоматически подставляется при загрузке."))
+        self.registry_date_button = QPushButton(self.registry_date.strftime("%d.%m.%Y"))
+        self.registry_date_button.clicked.connect(self._choose_registry_date)
+        self.registry_suffix_input = QLineEdit()
+        self.registry_suffix_input.setPlaceholderText("Например, Рождество")
+        self.registry_save_button = QPushButton("Сохранить")
+        self.registry_save_button.clicked.connect(self._save_registry_suffix)
+        row = QHBoxLayout()
+        row.addWidget(self.registry_date_button)
+        row.addWidget(self.registry_suffix_input, 1)
+        row.addWidget(self.registry_save_button)
+        content.addLayout(row)
+        self.registry_check_button = QPushButton("Проверить папки на выбранную дату")
+        self.registry_check_button.clicked.connect(self._inspect_registry_folders)
+        content.addWidget(self.registry_check_button)
+        self.registry_status = self._hint("")
+        content.addWidget(self.registry_status)
+        layout.addWidget(panel)
+
+        panel, content = self._panel()
         title = QLabel("Обновление программы")
         title.setObjectName("Section")
         content.addWidget(title)
@@ -331,6 +386,134 @@ class MainWindow(QWidget):
             if save:
                 self._save_paths()
 
+    def _browse_files(self):
+        names, _ = QFileDialog.getOpenFileNames(self, "Выберите один или несколько файлов", "", "Все файлы (*)")
+        if names:
+            self.source_input.setText(names[0] if len(names) == 1 else f"Выбрано файлов: {len(names)}")
+            self._source_files = tuple(Path(name) for name in names)
+
+    def _pick_source(self, label):
+        choice, ok = QInputDialog.getItem(self, "Источник файлов",
+            f"Что выбрать для категории «{label}»?", ["Папка", "Отдельные файлы"], 0, False)
+        if not ok:
+            return "", ()
+        if choice == "Отдельные файлы":
+            names, _ = QFileDialog.getOpenFileNames(self, "Выберите файлы", "", "Все файлы (*)")
+            return "", tuple(Path(name) for name in names)
+        return QFileDialog.getExistingDirectory(self, f"Выберите папку: {label}"), ()
+
+    def _set_registry_enabled(self, enabled):
+        for widget in (self.registry_date_button, self.registry_suffix_input, self.registry_save_button, self.registry_check_button):
+            widget.setEnabled(enabled and self.app_info is not None)
+
+    def _start_suffix_task(self, action, day, suffix=None, callback=None, *, for_upload=False):
+        if self._suffix_thread is not None or self._update_thread is not None or self._token_check is not None:
+            return
+        token = self.env_service.load_token()
+        if not token or not self.app_info:
+            QMessageBox.warning(self, "Приписки", "Укажите токен и app.update_path в config.json.")
+            return
+        self._suffix_callback = callback
+        self._suffix_for_upload = for_upload
+        self._suffix_thread = SuffixThread(DateSuffixService(self.app_info, token), action, day, suffix, self.config.destinations, self)
+        self._suffix_thread.finished.connect(self._suffix_finished)
+        self.send_button.setEnabled(False)
+        self.source_input.setEnabled(False)
+        self.browse_button.setEnabled(False)
+        self.files_button.setEnabled(False)
+        self.update_button.setEnabled(False)
+        self.token_check_button.setEnabled(False)
+        self.token_save_button.setEnabled(False)
+        self._set_registry_enabled(False)
+        if for_upload:
+            self.current_state_label.setText("Проверка приписки на Яндекс.Диске…")
+        else:
+            self.registry_status.setText("Обращение к Яндекс.Диску…")
+        self._suffix_thread.start()
+
+    def _suffix_finished(self):
+        worker, self._suffix_thread = self._suffix_thread, None
+        callback, self._suffix_callback = self._suffix_callback, None
+        self._set_busy(False)
+        self.token_check_button.setEnabled(True)
+        self.token_save_button.setEnabled(True)
+        self.update_button.setEnabled(self.app_info is not None)
+        self._set_registry_enabled(True)
+        value, error = worker.value, worker.error
+        worker.deleteLater()
+        if error:
+            if self._suffix_for_upload:
+                self.current_state_label.setText("Не удалось проверить приписку")
+                self.current_detail_label.setText("Загрузка отменена, чтобы не отправить файлы в неверную папку.")
+            else:
+                self.registry_status.setText(error)
+            QMessageBox.warning(self, "Приписки", error)
+            return
+        if callback is not None:
+            callback(value)
+
+    def _choose_registry_date(self):
+        selected = self._choose_date(self.registry_date)
+        if selected is not None:
+            self.registry_date = selected
+            self.registry_date_button.setText(selected.strftime("%d.%m.%Y"))
+            self.registry_suffix_input.clear()
+            self._start_suffix_task("lookup", selected, callback=self._registry_loaded)
+
+    def _registry_loaded(self, suffix):
+        self.registry_suffix_input.setText(suffix or "")
+        self.registry_status.setText("Запись найдена." if suffix else "На эту дату приписки ещё нет.")
+
+    def _save_registry_suffix(self):
+        try:
+            suffix = validate_suffix(self.registry_suffix_input.text())
+        except ConfigError as exc:
+            QMessageBox.warning(self, "Приписки", str(exc))
+            return
+        if not suffix and QMessageBox.question(self, "Удалить приписку",
+            "Удалить сохранённую приписку для выбранной даты?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._start_suffix_task("save", self.registry_date, suffix,
+            callback=lambda _: self.registry_status.setText("Приписка сохранена на Яндекс.Диске." if suffix
+                                                           else "Приписка удалена."))
+
+    def _inspect_registry_folders(self):
+        self._start_suffix_task("inspect", self.registry_date, callback=self._show_folder_report)
+
+    def _show_folder_report(self, report):
+        self.registry_suffix_input.setText(report.suffix)
+        lines = [f"Сохранённая приписка: {report.suffix or 'нет'}."]
+        candidates = []
+        for match in report.matches:
+            if match.source == match.target:
+                lines.append(f"Совпадает: {match.source}")
+            elif match.conflict:
+                lines.append(f"Конфликт (путь назначения занят): {match.source}")
+            else:
+                lines.append(f"Не совпадает: {match.source}")
+                candidates.append(match)
+        for missing in report.missing:
+            lines.append(f"Папка не найдена: {missing}")
+        if not report.matches and not report.missing:
+            lines.append("В настроенных маршрутах нет тега {date}.")
+        self.registry_status.setText("\n".join(lines))
+        if not candidates:
+            QMessageBox.information(self, "Проверка папок", "\n".join(lines))
+            return
+        labels = [f"{item.source} → {item.target}" for item in candidates]
+        selected, ok = QInputDialog.getItem(self, "Переименование папки",
+            "Выберите папку, которую нужно переименовать. Слияние и перезапись запрещены.",
+            labels, 0, False)
+        if not ok:
+            return
+        item = candidates[labels.index(selected)]
+        if QMessageBox.question(self, "Переименовать папку", f"{item.source}\n→ {item.target}\n\nПодтвердить?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._start_suffix_task("rename", self.registry_date, item,
+                                callback=lambda _: self._inspect_registry_folders())
+
     def _save_paths(self):
         if self.settings_error or not self.config:
             return False
@@ -360,6 +543,7 @@ class MainWindow(QWidget):
             return
         self.token_check_button.setEnabled(False)
         self.update_button.setEnabled(False)
+        self._set_registry_enabled(False)
         self.token_status.setText("Проверка соединения…")
         self._token_check = TokenCheck(self.env_service, token, self)
         self._token_check.result.connect(self._token_result)
@@ -374,6 +558,7 @@ class MainWindow(QWidget):
         self.update_button.setEnabled(self.app_info is not None and self._update_thread is None)
         self._token_check.deleteLater()
         self._token_check = None
+        self._set_registry_enabled(True)
 
     def _set_update_busy(self, busy):
         self.update_button.setEnabled(not busy and self.app_info is not None and self._token_check is None)
@@ -381,9 +566,10 @@ class MainWindow(QWidget):
         self.send_button.setEnabled(not busy and not self.upload_in_progress and self.config is not None)
         self.token_check_button.setEnabled(not busy)
         self.token_save_button.setEnabled(not busy)
+        self._set_registry_enabled(not busy)
 
     def _check_update(self):
-        if not self.app_info or self._update_thread is not None or self.upload_in_progress:
+        if not self.app_info or self._update_thread is not None or self._suffix_thread is not None or self.upload_in_progress:
             return
         token = self.env_service.load_token()
         if not token:
@@ -480,14 +666,14 @@ class MainWindow(QWidget):
             node = node.options[labels.index(label)].target
         return node
 
-    def _choose_date(self):
+    def _choose_date(self, initial=None):
         dialog = QDialog(self)
         dialog.setWindowTitle("Дата загрузки")
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel("Выберите дату для папки на Яндекс.Диске."))
         calendar = QCalendarWidget()
         calendar.setLocale(QLocale(QLocale.Russian, QLocale.Russia))
-        calendar.setSelectedDate(QDate.currentDate())
+        calendar.setSelectedDate(QDate(initial.year, initial.month, initial.day) if initial else QDate.currentDate())
         calendar.setNavigationBarVisible(True)
         calendar.setGridVisible(True)
         calendar.setFirstDayOfWeek(Qt.Monday)
@@ -517,39 +703,55 @@ class MainWindow(QWidget):
                 QMessageBox.warning(self, "Приписка", str(exc))
 
     def _upload_clicked(self):
-        if self.upload_in_progress or self._update_thread is not None or self._update_installing or not self.config:
+        if (self.upload_in_progress or self._update_thread is not None or self._suffix_thread is not None
+                or self._token_check is not None or self._update_installing or not self.config):
             return
         if not self.env_service.load_token():
             self.tabs.setCurrentIndex(1)
             self.token_status.setText("Сначала введите и сохраните токен Яндекс.Диска.")
             return
-
         destination = self._choose_destination()
         if destination is None:
             return
         selected_date = self._choose_date()
         if selected_date is None:
             return
-        suffix = self._choose_suffix()
-        if suffix is None:
-            return
+        self._start_suffix_task("lookup", selected_date,
+            callback=lambda suffix: self._upload_with_suffix(destination, selected_date, suffix),
+            for_upload=True)
 
-        # A manually supplied path overrides the saved default for this run.
-        folder = self.source_input.text().strip()
-        if not folder:
+    def _upload_with_suffix(self, destination, selected_date, saved_suffix):
+        if saved_suffix is not None:
+            suffix = saved_suffix
+        elif self.config.ask_date_suffix:
+            suffix = self._choose_suffix()
+            if suffix is None:
+                self.current_state_label.setText("Отправка отменена")
+                return
+        else:
+            suffix = ""
+
+        selected_files = self._source_files
+        folder = self.source_input.text().strip() if not selected_files else ""
+        if folder and Path(folder).is_file():
+            selected_files, folder = (Path(folder),), ""
+        if not folder and not selected_files:
             folder = self.local_inputs[destination.id].text().strip()
         if folder:
             valid, message = PathValidator.validate_local_directory(folder)
             if not valid:
                 QMessageBox.warning(self, "Папка недоступна", message)
                 folder = ""
-        if not folder:
-            folder = QFileDialog.getExistingDirectory(self, f"Выберите папку: {destination.label}")
-            if not folder:
+        if not folder and not selected_files:
+            folder, selected_files = self._pick_source(destination.label)
+            if not folder and not selected_files:
+                self.current_state_label.setText("Отправка отменена")
                 return
 
         remote = destination.resolve_path(selected_date, suffix)
-        task = UploadTask(Path(folder), remote, destination.id, destination.label, destination.extensions)
+        root = selected_files[0].parent if selected_files else Path(folder)
+        task = UploadTask(root, remote, destination.id, destination.label, destination.extensions,
+                          selected_files=selected_files)
         self.upload_in_progress = True
         self._set_busy(True)
         self.current_state_label.setText("Подготовка")
@@ -563,6 +765,7 @@ class MainWindow(QWidget):
         self.send_button.setEnabled(not busy and self.config is not None)
         self.source_input.setEnabled(not busy)
         self.browse_button.setEnabled(not busy)
+        self.files_button.setEnabled(not busy)
         self.tabs.setTabEnabled(1, not busy)
         self.cancel_button.setEnabled(busy)
 
@@ -612,6 +815,10 @@ class MainWindow(QWidget):
         self._finish("Загрузка отменена", "Уже загруженные файлы оставлены на Яндекс.Диске.")
 
     def closeEvent(self, event):
+        if self._suffix_thread is not None:
+            QMessageBox.information(self, "Приписки", "Дождитесь окончания обращения к Яндекс.Диску.")
+            event.ignore()
+            return
         if self._update_thread is not None:
             QMessageBox.information(self, "Обновление", "Дождитесь окончания обновления или нажмите «Отменить».")
             event.ignore()

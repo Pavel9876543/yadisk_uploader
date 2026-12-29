@@ -39,9 +39,11 @@ class MainWindowTest(unittest.TestCase):
     def _submit_video(self, folder=None, suffix="Рождество"):
         if folder:
             self.window.source_input.setText(str(folder))
-        with patch.object(QInputDialog, "getItem", side_effect=[("Видео", True), (suffix, True)]):
+        with patch.object(QInputDialog, "getItem", return_value=("Видео", True)):
             with patch.object(self.window, "_choose_date", return_value=date(2025, 12, 25)):
-                self.window._upload_clicked()
+                with patch.object(self.window, "_start_suffix_task", side_effect=lambda *a, **k: k["callback"](
+                        None if suffix == "Без приписки" else suffix)):
+                    self.window._upload_clicked()
         return self.window.upload_queue.get_next_task()
 
     def test_explicit_folder_and_chosen_date(self):
@@ -66,10 +68,11 @@ class MainWindowTest(unittest.TestCase):
 
     def test_no_default_requests_folder_and_photo_subquestion(self):
         with patch.object(QInputDialog, "getItem", side_effect=[
-            ("Фото", True), ("Исходные фото", True), ("Пасха", True)]):
+            ("Фото", True), ("Исходные фото", True)]):
             with patch.object(self.window, "_choose_date", return_value=date(2025, 4, 20)):
-                with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.root)) as dialog:
-                    self.window._upload_clicked()
+                with patch.object(self.window, "_pick_source", return_value=(str(self.root), ())) as dialog:
+                    with patch.object(self.window, "_start_suffix_task", side_effect=lambda *a, **k: k["callback"]("Пасха")):
+                        self.window._upload_clicked()
                     dialog.assert_called_once()
         task = self.window.upload_queue.get_next_task()
         self.assertEqual(task.category, "raw_photos")
@@ -126,6 +129,29 @@ class MainWindowTest(unittest.TestCase):
             worker.service.launch_install.assert_called_once_with(worker.value)
             close.assert_called_once()
         self.assertTrue(self.window._update_installing)
+
+    def test_saved_suffix_skips_manual_prompt_and_selected_files_are_preserved(self):
+        chosen=self.root/"chosen.mp4"
+        chosen.write_bytes(b"video")
+        with patch.object(QFileDialog,"getOpenFileNames",return_value=([str(chosen)],"")):
+            self.window._browse_files()
+        dest=next(d for d in self.window.config.destinations if d.id=="video")
+        with patch.object(self.window,"_choose_suffix") as prompt:
+            self.window._upload_with_suffix(dest,date(2025,12,25),"Рождество")
+            prompt.assert_not_called()
+        task=self.window.upload_queue.get_next_task()
+        self.assertEqual(task.selected_files,(chosen,))
+        self.assertIn("2025.12.25 Рождество",task.yadisk_path)
+
+    def test_manual_suffix_asked_only_when_flag_enabled(self):
+        from dataclasses import replace
+        self.window.config=replace(self.window.config,ask_date_suffix=True)
+        self.window.source_input.setText(str(self.root))
+        dest=next(d for d in self.window.config.destinations if d.id=="video")
+        with patch.object(self.window,"_choose_suffix",return_value="Пасха") as prompt:
+            self.window._upload_with_suffix(dest,date(2025,4,20),None)
+            prompt.assert_called_once()
+        self.assertIn("2025.04.20 Пасха",self.window.upload_queue.get_next_task().yadisk_path)
 
     def test_fields_follow_added_leaf(self):
         # The same widget builder must generate fields for additional IDs.

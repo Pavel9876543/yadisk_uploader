@@ -67,6 +67,7 @@ class RoutingConfig:
     destinations: tuple[Destination, ...]
     date_suffixes: tuple[str, ...]
     app: AppInfo | None = None
+    ask_date_suffix: bool = False
 
 
 def _text(data, key):
@@ -137,6 +138,9 @@ def parse_routing(data) -> RoutingConfig:
                 if identifier in destinations:
                     raise ConfigError(f"Повторяющийся id: {identifier}.")
                 path = _text(option, "yadisk_path")
+                for alias, canonical in (("<data>", "{date}"), ("<date>", "{date}"), ("{data}", "{date}"),
+                                         ("<year>", "{year}"), ("<R>", "{R}")):
+                    path = path.replace(alias, canonical)
                 if not path.startswith("/") or "\\" in path or any(p in (".", "..") for p in path.split("/")):
                     raise ConfigError(f"«{label}»: путь должен начинаться с / и вести от корня Яндекс.Диска.")
                 try:
@@ -167,8 +171,12 @@ def parse_routing(data) -> RoutingConfig:
     if not isinstance(suffixes, list) or not all(isinstance(item, str) for item in suffixes):
         raise ConfigError("date_suffixes должен быть списком строк.")
     suffixes = tuple(dict.fromkeys(validate_suffix(item) for item in suffixes if item.strip()))
+    ask_date_suffix = data.get("ask_date_suffix", False)
+    if not isinstance(ask_date_suffix, bool):
+        raise ConfigError("ask_date_suffix должен быть true или false.")
     return RoutingConfig(root, tuple(destinations.values()), suffixes,
-                         parse_app_info(data["app"]) if "app" in data else None)
+                         parse_app_info(data["app"]) if "app" in data else None,
+                         ask_date_suffix)
 
 
 class ConfigService:

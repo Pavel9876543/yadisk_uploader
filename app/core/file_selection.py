@@ -40,3 +40,32 @@ def select_files(folder: Path, extensions: tuple[str, ...] | None,
         description = ", ".join(sorted(allowed)) if allowed is not None else "любого формата"
         raise NoMatchingFiles(f"В данной папке не найдены файлы подходящего формата ({description}).")
     return files
+
+
+def select_explicit_files(paths: tuple[Path, ...], extensions: tuple[str, ...] | None,
+                          should_cancel: Callable[[], bool] | None = None) -> list[Path]:
+    """Filter only explicitly selected files; never scan neighboring directories."""
+    allowed = None if extensions is None else {ext.lower() for ext in extensions}
+    selected = []
+    destinations = set()
+    seen_paths = set()
+    for path in paths:
+        if should_cancel and should_cancel():
+            raise UploadCancelled("Загрузка прервана пользователем")
+        if path.is_symlink() or not path.is_file():
+            raise FileNotFoundError(str(path))
+        if allowed is not None and path.suffix.lower() not in allowed:
+            continue
+        canonical = path.resolve()
+        if canonical in seen_paths:
+            continue
+        seen_paths.add(canonical)
+        name = path.name.casefold()
+        if name in destinations:
+            raise ValueError(f"Выбраны разные файлы с одинаковым именем: {path.name}.")
+        destinations.add(name)
+        selected.append(path)
+    if not selected:
+        description = ", ".join(sorted(allowed)) if allowed is not None else "любого формата"
+        raise NoMatchingFiles(f"Среди выбранных файлов не найдены файлы подходящего формата ({description}).")
+    return selected

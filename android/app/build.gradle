@@ -1,0 +1,78 @@
+import groovy.json.JsonSlurper
+plugins {
+    id 'com.android.application'
+}
+def sharedConfigFile = rootProject.file('../app/config/config.json')
+def sharedConfig = new JsonSlurper().parse(sharedConfigFile)
+def programName = sharedConfig.app.name
+def programVersion = sharedConfig.app.version
+def signingFile = rootProject.file('keystore.properties')
+android {
+    namespace 'ru.pavel9876543.yadiskuploader'
+    compileSdk 35
+    defaultConfig {
+        applicationId sharedConfig.android.application_id
+        minSdk 26
+        targetSdk 35
+        versionCode sharedConfig.android.version_code as int
+        versionName programVersion
+        resValue 'string', 'app_name', programName
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    signingConfigs {
+        if (signingFile.exists()) {
+            def keys = new Properties()
+            signingFile.withInputStream { keys.load(it) }
+            release {
+                storeFile rootProject.file(keys.getProperty('storeFile'))
+                storePassword keys.getProperty('storePassword')
+                keyAlias keys.getProperty('keyAlias')
+                keyPassword keys.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingFile.exists()) signingConfig signingConfigs.release
+        }
+    }
+    sourceSets {
+        main.assets.srcDirs += layout.buildDirectory.dir('generated/sharedConfig')
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
+def syncConfig = tasks.register('syncSharedConfig', Copy) {
+    from sharedConfigFile
+    into layout.buildDirectory.dir('generated/sharedConfig')
+}
+tasks.named('preBuild').configure { dependsOn syncConfig }
+['Debug', 'Release'].each { variant ->
+    tasks.register("publish${variant}") {
+        dependsOn "assemble${variant}"
+        doLast {
+            if (variant == 'Release' && !signingFile.exists()) {
+                throw new GradleException('Release needs android/keystore.properties; see README.')
+            }
+            def apk = layout.buildDirectory.file("outputs/apk/${variant.toLowerCase()}/app-${variant.toLowerCase()}.apk").get().asFile
+            if (!apk.isFile()) throw new GradleException("APK not found: $apk")
+            def output = rootProject.file('../dist/android')
+            output.mkdirs()
+            copy {
+                from apk
+                into output
+                rename { "${programName}_android.apk" }
+            }
+            new File(output, "${programName}_android_version.txt").setText(programVersion + '\n', 'UTF-8')
+        }
+    }
+}

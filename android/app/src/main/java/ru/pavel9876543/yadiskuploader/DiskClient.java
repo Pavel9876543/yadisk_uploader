@@ -1,0 +1,262 @@
+package ru.pavel9876543.yadiskuploader;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+final class DiskClient implements DateRegistry.Store {
+    private static final String API="https://cloud-api.yandex.net/v1/disk";
+    private static final int BUFFER=128*1024;
+    interface Input {InputStream open()throws Exception;}
+    interface Progress {void update(long done,long total);}
+    static final class Cancelled extends IOException{Cancelled(){super("Операция отменена");}}
+    static final class Cancellation {
+        private final AtomicBoolean cancelled=new AtomicBoolean();
+        private final Set<HttpURLConnection> connections=new HashSet<>();
+        synchronized void add(HttpURLConnection c)throws Cancelled{check();connections.add(c);}
+        synchronized void remove(HttpURLConnection c){connections.remove(c);}
+        boolean cancelledForUi(){return cancelled.get();}
+        void check()throws Cancelled{if(cancelled.get()||Thread.currentThread().isInterrupted())throw new Cancelled();}
+        void cancel(){
+            cancelled.set(true);
+            ArrayList<HttpURLConnection> copy;
+            synchronized(this){copy=new ArrayList<>(connections);}
+            for(HttpURLConnection connection:copy)connection.disconnect();
+        }
+    }
+    static final class DiskError extends IOException {
+        final int status;final String code;
+        DiskError(int status,String code){
+            super("Яндекс.Диск: "+message(status)+(code.isEmpty()?"":" ("+code+")"));this.status=status;this.code=code;
+        }
+        static String message(int status){
+            switch(status){
+                case 401:return "неверный токен";
+                case 403:return "нет прав доступа";
+                case 404:return "путь не найден";
+                case 409:return "конфликт пути";
+                case 413:return "слишком большой файл";
+                case 429:return "слишком много запросов";
+                case 507:return "недостаточно места";
+                default:return "HTTP "+status;
+            }
+        }
+        boolean retryable(){return status==429||status>=500&&status!=507;}
+    }
+    static final class Meta{
+        final long size;final String type;
+        Meta(long size,String type){this.size=size;this.type=type;}
+    }
+    final String token;final Cancellation cancel;
+    DiskClient(String token,Cancellation cancellation){
+        if(token==null||token.trim().isEmpty()||token.contains("\n")||token.contains("\r"))throw new IllegalArgumentException("Сначала сохраните токен Яндекс.Диска");
+        this.token=token.trim();this.cancel=cancellation;
+    }
+    DiskClient(String token){this(token,new Cancellation());}
+    static String enc(String s)throws Exception{return URLEncoder.encode(s,"UTF-8");}
+    static String u(String endpoint,String... params)throws Exception{
+        StringBuilder result=new StringBuilder(API).append(endpoint);
+        for(int i=0;i<params.length;i+=2)result.append(i==0?'?':'&').append(enc(params[i])).append('=').append(enc(params[i+1]));
+        return result.toString();
+    }
+    HttpURLConnection connect(String address,String method,boolean auth)throws Exception{
+        cancel.check();
+        URL url=new URL(address);
+        if(!"https".equals(url.getProtocol())||url.getUserInfo()!=null||
+                (auth&&!"cloud-api.yandex.net".equalsIgnoreCase(url.getHost())))throw new IOException("Недопустимый адрес Яндекс.Диска");
+        HttpURLConnection conn=(HttpURLConnection)url.openConnection();
+        conn.setConnectTimeout(15000);conn.setReadTimeout(180000);conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod(method);
+        if(auth)conn.setRequestProperty("Authorization","OAuth "+token);
+        cancel.add(conn);
+        return conn;
+    }
+    void close(HttpURLConnection conn){cancel.remove(conn);conn.disconnect();}
+    byte[] readLimit(InputStream source,int limit)throws Exception{
+        try(InputStream in=source;ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] buf=new byte[BUFFER];int n;
+            while((n=in.read(buf))!=-1){cancel.check();if(out.size()+n>limit)throw new IOException("Ответ слишком большой");out.write(buf,0,n);}
+            return out.toByteArray();
+        }
+    }
+    DiskError error(HttpURLConnection c,int status){
+        String code="";
+        try{
+            InputStream stream=c.getErrorStream();
+            if(stream!=null)code=new JSONObject(new String(readLimit(stream,16384),StandardCharsets.UTF_8)).optString("error","");
+            if(!code.matches("[A-Za-z0-9_]{0,100}"))code="";
+        }catch(Exception ignored){}
+        return new DiskError(status,code);
+    }
+    JSONObject api(String method,String address,int... accepted)throws Exception{
+        HttpURLConnection c=connect(address,method,true);
+        try{
+            int status=c.getResponseCode();
+            boolean ok=false;for(int a:accepted)if(status==a)ok=true;
+            if(!ok)throw error(c,status);
+            if(status==204)return new JSONObject();
+            byte[] bytes=readLimit(c.getInputStream(),8*1024*1024);
+            return bytes.length==0?new JSONObject():new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+        }finally{close(c);}
+    }
+    interface Attempt<T>{T run()throws Exception;}
+    <T>T retry(Attempt<T> work)throws Exception{
+        for(int attempt=0;;attempt++){
+            cancel.check();
+            try{return work.run();}
+            catch(Cancelled e){throw e;}
+            catch(IOException e){
+                cancel.check();
+                if(attempt>=2||e instanceof DiskError&&!((DiskError)e).retryable())throw e;
+                for(int waited=0;waited<(attempt+1)*8;waited++){cancel.check();Thread.sleep(250);}
+            }
+        }
+    }
+    boolean checkToken()throws Exception{api("GET",API,200);return true;}
+    Meta meta(String path)throws Exception{
+        return retry(()->{
+            try{JSONObject data=api("GET",u("/resources","path",path,"fields","size,type"),200);
+                return new Meta(data.optLong("size",-1),data.optString("type"));}
+            catch(DiskError e){if(e.status==404)return null;throw e;}
+        });
+    }
+    @Override public boolean mkdirUnique(String path)throws Exception{
+        try{api("PUT",u("/resources","path",path),201);return true;}
+        catch(DiskError e){if(e.status==409){
+            Meta m=meta(path);if(m!=null&&"dir".equals(m.type))return false;
+        }throw e;}
+    }
+    @Override public void ensureDir(String path)throws Exception{
+        String current="";
+        for(String part:path.split("/")){
+            if(part.isEmpty())continue;
+            current+="/"+part;
+            Meta m=meta(current);
+            if(m==null)mkdirUnique(current);
+            else if(!"dir".equals(m.type))throw new IOException("Путь занят файлом: "+current);
+        }
+    }
+    private void waitOperation(JSONObject result)throws Exception{
+        String href=result.optString("href","");
+        if(href.isEmpty())return;
+        URL url=new URL(href);
+        if(!"cloud-api.yandex.net".equalsIgnoreCase(url.getHost())||!url.getPath().startsWith("/v1/disk/operations/"))return;
+        long deadline=System.currentTimeMillis()+300000;
+        while(System.currentTimeMillis()<deadline){
+            cancel.check();
+            JSONObject data=retry(()->api("GET",href,200));
+            String status=data.optString("status");
+            if("success".equals(status))return;
+            if("failed".equals(status))throw new IOException("Операция на Яндекс.Диске завершилась ошибкой");
+            Thread.sleep(1000);
+        }
+        throw new IOException("Яндекс.Диск ещё выполняет операцию. Проверьте папку позднее.");
+    }
+    @Override public void remove(String path)throws Exception{
+        try{waitOperation(api("DELETE",u("/resources","path",path,"permanently","true"),204,202));}
+        catch(DiskError e){if(e.status!=404)throw e;}
+    }
+    @Override public void move(String source,String target)throws Exception{
+        if(meta(target)!=null)throw new IOException("Папка назначения уже существует");
+        waitOperation(api("POST",u("/resources/move","from",source,"path",target,"overwrite","false","force_async","false"),201,202));
+    }
+    @Override public Map<String,String> list(String path)throws Exception{
+        Map<String,String> entries=new LinkedHashMap<>();
+        for(int offset=0;;offset+=200){
+            final int page=offset;
+            JSONObject data;
+            try{data=retry(()->api("GET",u("/resources","path",path,"limit","200","offset",String.valueOf(page)),200));}
+            catch(DiskError e){if(e.status==404)return entries;throw e;}
+            JSONObject embedded=data.optJSONObject("_embedded");
+            if(embedded==null)throw new IOException("Путь не является папкой: "+path);
+            JSONArray items=embedded.getJSONArray("items");
+            for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);entries.put(item.getString("name"),item.getString("type"));}
+            if(items.length()<200)break;
+        }
+        return entries;
+    }
+    String link(String path,boolean upload,boolean overwrite)throws Exception{
+        JSONObject answer=upload?api("GET",u("/resources/upload","path",path,"overwrite",String.valueOf(overwrite)),200):
+                api("GET",u("/resources/download","path",path),200);
+        return answer.getString("href");
+    }
+    boolean upload(String path,long size,Input input,boolean overwrite,Progress progress)throws Exception{
+        return retry(()->{
+            if(!overwrite){
+                Meta old=meta(path);
+                if(old!=null){if("file".equals(old.type))return false;throw new IOException("Путь занят папкой: "+path);}
+            }
+            String href;
+            try{href=link(path,true,overwrite);}catch(DiskError e){if(!overwrite&&e.status==409){Meta current=meta(path);if(current!=null&&"file".equals(current.type))return false;}throw e;}
+            HttpURLConnection connection=connect(href,"PUT",false);
+            try{
+                connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/octet-stream");
+                if(size>=0)connection.setFixedLengthStreamingMode(size);else connection.setChunkedStreamingMode(BUFFER);
+                long done=0;progress.update(0,size);
+                try(InputStream in=input.open();OutputStream out=connection.getOutputStream()){
+                    if(in==null)throw new IOException("Файл недоступен");
+                    byte[] buf=new byte[BUFFER];int n;
+                    while((n=in.read(buf))!=-1){cancel.check();out.write(buf,0,n);done+=n;progress.update(done,size);}
+                }
+                cancel.check();
+                int status=connection.getResponseCode();
+                if(status!=201&&status!=200&&status!=202){
+                    if(!overwrite&&status==409){Meta current=meta(path);if(current!=null&&"file".equals(current.type))return false;}
+                    throw error(connection,status);
+                }
+                return true;
+            }finally{close(connection);}
+        });
+    }
+    @Override public void write(String path,byte[] content)throws Exception{
+        upload(path,content.length,()->new ByteArrayInputStream(content),true,(done,total)->{});
+    }
+    void download(String path,OutputStream output,long size,Progress progress)throws Exception{
+        String href=link(path,false,false);
+        HttpURLConnection conn=connect(href,"GET",false);
+        try{
+            int status=conn.getResponseCode();
+            if(status!=200)throw error(conn,status);
+            try(InputStream in=conn.getInputStream()){
+                byte[] buf=new byte[BUFFER];int n;long done=0;
+                progress.update(0,size);
+                while((n=in.read(buf))!=-1){
+                    cancel.check();done+=n;
+                    if(size>=0&&done>size)throw new IOException("Размер скачивания превышает заявленный");
+                    output.write(buf,0,n);progress.update(done,size);
+                }
+                if(size>=0&&done!=size)throw new IOException("Неполное скачивание файла");
+            }
+        }finally{close(conn);}
+    }
+    @Override public byte[] read(String path,int max)throws Exception{
+        Meta m=meta(path);if(m==null)return null;
+        if(!"file".equals(m.type)||m.size<0||m.size>max)throw new IOException("Некорректный размер файла: "+path);
+        return retry(()->{
+            try(ByteArrayOutputStream out=new ByteArrayOutputStream((int)m.size)){
+                download(path,out,m.size,(done,total)->{});return out.toByteArray();
+            }
+        });
+    }
+    void downloadTo(String path,File file,Progress progress)throws Exception{
+        Meta m=meta(path);if(m==null||m.size<=0||!"file".equals(m.type))throw new IOException("Файл обновления не найден");
+        if(file.getParentFile().getUsableSpace()<m.size)throw new IOException("Недостаточно места для скачивания");
+        retry(()->{try(FileOutputStream out=new FileOutputStream(file)){download(path,out,m.size,progress);}return null;});
+    }
+}

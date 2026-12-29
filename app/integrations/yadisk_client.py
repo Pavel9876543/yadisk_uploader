@@ -88,7 +88,7 @@ class YadiskClient:
     def upload_folder(self, local_folder: Path, yadisk_folder: str, on_progress=None,
                       on_skip=None, should_cancel: Callable[[], bool] | None = None,
                       *, extensions: tuple[str, ...] | None = None,
-                      files: list[Path] | None = None, max_workers: int = MAX_PARALLEL_UPLOADS) -> UploadResult:
+                      files: list[Path] | None = None, flat: bool = False, max_workers: int = MAX_PARALLEL_UPLOADS) -> UploadResult:
         def check_cancel():
             if should_cancel and should_cancel():
                 raise UploadCancelled("Загрузка прервана пользователем")
@@ -102,7 +102,10 @@ class YadiskClient:
         sizes = {file: file.stat().st_size for file in files}
         total = sum(sizes.values())
         known = set()
-        targets = {file: f"{yadisk_folder.rstrip('/')}/{file.relative_to(local_folder).as_posix()}"
+        def relative(file):
+            return file.name if flat else file.relative_to(local_folder).as_posix()
+
+        targets = {file: f"{yadisk_folder.rstrip('/')}/{relative(file)}"
                    for file in files}
         # Create each parent once before workers start; avoid concurrent mkdir races.
         for parent in sorted({str(PurePosixPath(target).parent) for target in targets.values()}):
@@ -183,7 +186,7 @@ class YadiskClient:
                         raise
                     except Exception as exc:
                         detail = translate_exception(exc)
-                        failed.append((file.relative_to(local_folder).as_posix(), detail))
+                        failed.append((relative(file), detail))
                         # Do not stop other independent files because one file failed.
                         logger.warning("Ошибка загрузки %s: %s", file.name, detail)
                     report(file, sizes[file], complete=True)
