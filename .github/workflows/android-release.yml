@@ -47,6 +47,12 @@ jobs:
       - name: Run Android tests and assemble Release
         working-directory: android
         run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:publishRelease
+      - name: Show Android Lint report
+        if: always()
+        shell: bash
+        run: |
+          report=android/app/build/intermediates/lint_intermediate_text_report/release/lintReportRelease/lint-results-release.txt
+          if test -f "$report"; then cat "$report"; fi
       - name: Verify Release APK
         shell: bash
         run: |
