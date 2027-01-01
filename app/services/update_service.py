@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 import yadisk
 
-from services.config_service import AppInfo, parse_routing, valid_windows_name
+from services.config_service import AppInfo, ConfigService, parse_routing, valid_windows_name
 
 CHUNK_SIZE = 1024 * 1024
 MAX_VERSION_BYTES = 4096
@@ -201,9 +201,10 @@ def extract_archive(archive: Path, stage: Path, app: AppInfo, release: Release,
 
 
 class UpdateService:
-    def __init__(self, app: AppInfo, token: str, *, disk_factory=None):
+    def __init__(self, app: AppInfo, token: str, *, disk_factory=None, config_path=None):
         self.app = app
         self.token = token
+        self.config_path = config_path
         self.disk_factory = disk_factory or (lambda: yadisk.YaDisk(
             token=token, default_args={"timeout": (15, 60), "n_retries": 2, "retry_interval": 2}))
 
@@ -274,6 +275,13 @@ class UpdateService:
             # Keep manually configured update locations across replacement of the bundle.
             config_path = stage / "_internal/config/config.json"
             config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            if self.config_path is not None:
+                previous = ConfigService(self.config_path).load_document()
+                parse_routing(previous)
+                previous.setdefault("app", {})["version"] = config["app"]["version"]
+                if "android" in config:
+                    previous.setdefault("android", {})["version_code"] = config["android"]["version_code"]
+                config = previous
             config["app"]["update_path"] = self.app.update_path
             for key in ("windows_archive_path", "windows_version_path", "android_apk_path", "android_version_path"):
                 value = getattr(self.app, key)

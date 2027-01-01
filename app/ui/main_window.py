@@ -23,6 +23,7 @@ from services.update_service import UpdateCancelled, UpdateError, UpdateService,
 from utils.error_translator import translate_exception
 
 from .help_dialog import HelpDialog
+from .configuration_editor import ConfigurationEditor
 
 
 class TokenCheck(QThread):
@@ -97,6 +98,8 @@ class SuffixThread(QThread):
                 self.value = self.service.inspect(self.day, self.destinations)
             elif self.action == "rename":
                 self.service.rename(self.day, self.destinations, self.suffix)
+            elif self.action == "unlock":
+                self.value = self.service.release_stale_lock()
             else:
                 self.service.save(self.day, self.suffix)
         except Exception as exc:
@@ -174,8 +177,8 @@ class MainWindow(QWidget):
             QPushButton#Send:hover { background: #0e625b; }
             QPushButton:disabled, QPushButton#Send:disabled { background: #e5e9ef; color: #8190a0; border-color: #d3dae2; }
             QTabWidget::pane { border: 1px solid #d6dee7; background: #f7f9fc; border-radius: 7px; }
-            QTabBar::tab { background: #e0e6ed; padding: 11px 22px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
-            QTabBar::tab:selected { background: #f7f9fc; font-weight: 700; }
+            QTabBar::tab { background: #e0e6ed; min-width: 100px; font-weight: 600; padding: 11px 22px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
+            QTabBar::tab:selected { background: #f7f9fc; }
             QProgressBar { background: #e4e9ef; border: none; border-radius: 5px; text-align: center; min-height: 23px; }
             QProgressBar::chunk { background: #66c8b7; border-radius: 5px; }
         """)
@@ -186,6 +189,7 @@ class MainWindow(QWidget):
         header = QHBoxLayout()
         title = QLabel(self.app_info.name if self.app_info else "Загрузка на Яндекс.Диск")
         title.setObjectName("Title")
+        self.title_label = title
         header.addWidget(title)
         header.addStretch()
         help_button = QPushButton("Справка")
@@ -196,6 +200,10 @@ class MainWindow(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._upload_tab(), "Загрузка")
         self.tabs.addTab(self._settings_tab(), "Настройки")
+        self.configuration_editor = ConfigurationEditor(self.config_service, self._before_config_save, self._config_saved)
+        self.tabs.addTab(self.configuration_editor, "Конфигурация")
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setUsesScrollButtons(True)
         root.addWidget(self.tabs, 1)
 
     @staticmethod
@@ -277,6 +285,35 @@ class MainWindow(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 16, 16, 16)
 
+        panel, content = self._panel()
+        title = QLabel("Обновление программы")
+        title.setObjectName("Section")
+        content.addWidget(title)
+        self.version_label = QLabel(f"Установленная версия: {self.app_info.version}" if self.app_info
+                                    else "Версия не задана в config.json.")
+        content.addWidget(self.version_label)
+        content.addWidget(self._hint("Пути файлов обновления задаются во вкладке «Конфигурация»."))
+        self.update_status = self._hint("Проверить наличие новой версии на Яндекс.Диске.")
+        content.addWidget(self.update_status)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setFormat("Ожидание")
+        self.update_progress.hide()
+        content.addWidget(self.update_progress)
+        row = QHBoxLayout()
+        self.update_button = QPushButton("Обновить")
+        self.update_button.setEnabled(self.app_info is not None)
+        self.update_button.clicked.connect(self._check_update)
+        row.addWidget(self.update_button)
+        self.cancel_update_button = QPushButton("Отменить")
+        self.cancel_update_button.setEnabled(False)
+        self.cancel_update_button.clicked.connect(self._cancel_update)
+        row.addWidget(self.cancel_update_button)
+        row.addStretch()
+        content.addLayout(row)
+        layout.addWidget(panel)
+
         token_panel, content = self._panel()
         title = QLabel("Токен Яндекс.Диска")
         title.setObjectName("Section")
@@ -321,7 +358,7 @@ class MainWindow(QWidget):
 
         self.settings_status = self._hint(self.settings_error)
         content.addWidget(self.settings_status)
-        content.addWidget(self._hint("Вопросы, форматы и пути на Яндекс.Диске задаются в config.json."))
+        content.addWidget(self._hint("Вопросы, форматы и пути на Яндекс.Диске меняются во вкладке «Конфигурация»."))
         layout.addWidget(panel)
 
         panel, content = self._panel()
@@ -344,41 +381,41 @@ class MainWindow(QWidget):
         self.registry_check_button = QPushButton("Проверить папки на выбранную дату")
         self.registry_check_button.clicked.connect(self._inspect_registry_folders)
         content.addWidget(self.registry_check_button)
+        self.registry_unlock_button = QPushButton("Снять зависшую блокировку")
+        self.registry_unlock_button.clicked.connect(self._recover_registry_lock)
+        content.addWidget(self.registry_unlock_button)
         self.registry_status = self._hint("")
         content.addWidget(self.registry_status)
         layout.addWidget(panel)
 
-        panel, content = self._panel()
-        title = QLabel("Обновление программы")
-        title.setObjectName("Section")
-        content.addWidget(title)
-        self.version_label = QLabel(f"Установленная версия: {self.app_info.version}" if self.app_info
-                                    else "Версия не задана в config.json.")
-        content.addWidget(self.version_label)
-        content.addWidget(self._hint(f"Пути обновления меняются в JSON: {self.config_service.config_path}. Поля app.windows_archive_path и app.windows_version_path."))
-        self.update_status = self._hint("Проверить наличие новой версии на Яндекс.Диске.")
-        content.addWidget(self.update_status)
-        self.update_progress = QProgressBar()
-        self.update_progress.setRange(0, 100)
-        self.update_progress.setValue(0)
-        self.update_progress.setFormat("Ожидание")
-        self.update_progress.hide()
-        content.addWidget(self.update_progress)
-        row = QHBoxLayout()
-        self.update_button = QPushButton("Обновить")
-        self.update_button.setEnabled(self.app_info is not None)
-        self.update_button.clicked.connect(self._check_update)
-        row.addWidget(self.update_button)
-        self.cancel_update_button = QPushButton("Отменить")
-        self.cancel_update_button.setEnabled(False)
-        self.cancel_update_button.clicked.connect(self._cancel_update)
-        row.addWidget(self.cancel_update_button)
-        row.addStretch()
-        content.addLayout(row)
-        layout.addWidget(panel)
         layout.addStretch()
         scroll.setWidget(page)
         return scroll
+
+    def _before_config_save(self):
+        if self.upload_in_progress or self._update_thread or self._suffix_thread or self._token_check or self._update_installing:
+            raise ConfigError("Дождитесь завершения текущей операции.")
+        if not self._save_paths():
+            raise ConfigError("Сначала сохраните локальные папки.")
+
+    def _config_saved(self, config):
+        token = self.token_input.text()
+        suffix_draft = self.registry_suffix_input.text()
+        self.config = config
+        self.config_error = ""
+        self.app_info = config.app
+        if self.app_info:
+            self.setWindowTitle(f"{self.app_info.name} — {self.app_info.version}")
+            self.title_label.setText(self.app_info.name)
+        old = self.tabs.widget(1)
+        self.tabs.removeTab(1)
+        self.local_inputs = {}
+        self.tabs.insertTab(1, self._settings_tab(), "Настройки")
+        self.token_input.setText(token)
+        self.registry_suffix_input.setText(suffix_draft)
+        self.tabs.setCurrentWidget(self.configuration_editor)
+        old.deleteLater()
+        self.send_button.setEnabled(True)
 
     def _browse(self, field, save=False):
         selected = QFileDialog.getExistingDirectory(self, "Выберите папку с файлами", field.text())
@@ -404,8 +441,19 @@ class MainWindow(QWidget):
         return QFileDialog.getExistingDirectory(self, f"Выберите папку: {label}"), ()
 
     def _set_registry_enabled(self, enabled):
-        for widget in (self.registry_date_button, self.registry_suffix_input, self.registry_save_button, self.registry_check_button):
+        for widget in (self.registry_date_button, self.registry_suffix_input, self.registry_save_button, self.registry_check_button, self.registry_unlock_button):
             widget.setEnabled(enabled and self.app_info is not None)
+
+    def _recover_registry_lock(self):
+        if not self.app_info:
+            return
+        answer = QMessageBox.question(self, "Восстановление приписок",
+            "Убедитесь, что на других устройствах завершено редактирование приписок. "
+            "Будет снята только пустая блокировка старше 15 минут; сам файл приписок останется прежним.\n\n"
+            + self.app_info.registry_path + ".lock", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self._start_suffix_task("unlock", self.registry_date, callback=lambda removed: self.registry_status.setText(
+                "Блокировка снята. Теперь сохраните приписку." if removed else "Блокировки нет. Можно сохранить приписку."))
 
     def _start_suffix_task(self, action, day, suffix=None, callback=None, *, for_upload=False):
         if self._suffix_thread is not None or self._update_thread is not None or self._token_check is not None:
@@ -587,7 +635,7 @@ class MainWindow(QWidget):
         self.update_progress.show()
         self.update_progress.setRange(0, 0)
         self.update_status.setText("Проверка версии на Яндекс.Диске…")
-        self._start_update_thread(UpdateService(app_info, token))
+        self._start_update_thread(UpdateService(app_info, token, config_path=self.config_service.config_path))
 
     def _start_update_thread(self, service, release=None):
         self._set_update_busy(True)
@@ -776,6 +824,7 @@ class MainWindow(QWidget):
         self.browse_button.setEnabled(not busy)
         self.files_button.setEnabled(not busy)
         self.tabs.setTabEnabled(1, not busy)
+        self.tabs.setTabEnabled(2, not busy)
         self.cancel_button.setEnabled(busy)
 
     def _cancel_upload(self):
