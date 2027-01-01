@@ -2,7 +2,7 @@
 
 import io
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 
 import yadisk
@@ -104,7 +104,9 @@ class DateSuffixService:
                 # mistake our own existing directory for a lock held by another client.
                 disk.mkdir(self.lock_path, n_retries=0)
             except yadisk.exceptions.PathExistsError as exc:
-                raise SuffixServiceError("Приписки сейчас редактируются с другого устройства. Повторите позже.") from exc
+                raise SuffixServiceError("Файл приписок заблокирован текущей или незавершённой операцией. "
+                                         "Если другие устройства уже закончили работу, в настройках нажмите "
+                                         "«Снять зависшую блокировку». Путь: " + self.lock_path) from exc
             save_error = None
             try:
                 records = self._read(disk)
@@ -131,6 +133,34 @@ class DateSuffixService:
                             "Приписка сохранена, но не удалось снять блокировку файла. "
                             f"Проверьте блокировку {self.lock_path} на Яндекс.Диске.") from exc
 
+
+    def release_stale_lock(self):
+        """Explicit recovery only; never expire an active writer automatically."""
+        with self.disk_factory() as disk:
+            try:
+                meta = disk.get_meta(self.lock_path, fields=["type", "modified"])
+            except yadisk.exceptions.PathNotFoundError:
+                return False
+            modified = getattr(meta, "modified", None)
+            if isinstance(modified, str):
+                try:
+                    modified = datetime.fromisoformat(modified.replace("Z", "+00:00"))
+                except ValueError:
+                    modified = None
+            if (meta.type != "dir" or not isinstance(modified, datetime) or modified.tzinfo is None
+                    or (datetime.now(timezone.utc) - modified).total_seconds() < 900):
+                raise SuffixServiceError("Блокировка создана менее 15 минут назад или её возраст неизвестен. "
+                                         "Дождитесь завершения работы других устройств и повторите позже.")
+            if list(disk.listdir(self.lock_path)):
+                raise SuffixServiceError("В блокировке есть данные; автоматическое удаление запрещено.")
+            try:
+                current = disk.get_meta(self.lock_path, fields=["type", "modified"])
+            except yadisk.exceptions.PathNotFoundError:
+                return False
+            if current.type != "dir" or getattr(current, "modified", None) != getattr(meta, "modified", None):
+                raise SuffixServiceError("Блокировка изменилась. Дождитесь завершения работы других устройств.")
+            disk.remove(self.lock_path, permanently=True, wait=True, poll_timeout=60)
+            return True
 
     def inspect(self, day, destinations):
         with self.disk_factory() as disk:

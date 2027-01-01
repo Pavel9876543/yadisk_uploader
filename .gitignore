@@ -9,6 +9,7 @@ dist/
 compile_*.log
 run.log
 run_install.log
+app/config/config.json.bak
 
 # Android build output and local signing/SDK settings
 .gradle/

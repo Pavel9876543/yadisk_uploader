@@ -19,6 +19,7 @@ final class DateRegistry {
         boolean mkdirUnique(String path)throws Exception;
         void remove(String path)throws Exception;
         default void releaseLock(String path)throws Exception{remove(path);}
+        default long lockAgeSeconds(String path)throws Exception{return -1;}
         Map<String,String> list(String path)throws Exception;
         void move(String source,String target)throws Exception;
     }
@@ -74,7 +75,7 @@ final class DateRegistry {
         suffix=AppConfig.validateSuffix(suffix);
         store.requireDir(parent());
         String lock=path+".lock";
-        if(!store.mkdirUnique(lock))throw new IllegalStateException("Приписки редактируются с другого устройства. Повторите позже.");
+        if(!store.mkdirUnique(lock))throw new IllegalStateException("Файл приписок заблокирован текущей или незавершённой операцией. Если другие устройства закончили работу, в настройках нажмите «Снять зависшую блокировку». Путь: "+lock);
         Exception failure=null;
         try{
             Map<LocalDate,String> data=read();
@@ -90,6 +91,14 @@ final class DateRegistry {
                 failure.addSuppressed(new IllegalStateException(warning,e));
             }
         }
+    }
+    boolean releaseStaleLock()throws Exception{
+        String lock=path+".lock";long age=store.lockAgeSeconds(lock);
+        if(age==-2)return false;
+        if(age<900)throw new IllegalStateException("Блокировка создана менее 15 минут назад или её возраст неизвестен. Дождитесь завершения работы других устройств и повторите позже.");
+        if(!store.list(lock).isEmpty())throw new IllegalStateException("В блокировке есть данные; автоматическое удаление запрещено.");
+        if(store.lockAgeSeconds(lock)<900)throw new IllegalStateException("Блокировка изменилась. Дождитесь завершения работы других устройств.");
+        store.releaseLock(lock);return true;
     }
     static List<Plan> plans(List<AppConfig.Destination> destinations,LocalDate day,String suffix){
         Map<String,Plan> result=new LinkedHashMap<>();

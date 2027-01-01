@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "YadiskUploader",
-    "version": "1.1.3",
+    "version": "1.1.4",
     "update_path": "/Медиатека/Софт/Windows",
     "date_suffixes_path": "/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt",
     "windows_archive_path": "/Медиатека/Софт/Windows/YadiskUploader.zip",
@@ -101,6 +101,6 @@
   "ask_date_suffix": false,
   "android": {
     "application_id": "ru.pavel9876543.yadiskuploader",
-    "version_code": 4
+    "version_code": 5
   }
 }

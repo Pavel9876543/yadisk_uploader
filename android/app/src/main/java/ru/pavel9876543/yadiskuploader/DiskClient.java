@@ -154,6 +154,14 @@ class DiskClient implements DateRegistry.Store {
             Meta m=meta(path);if(m!=null&&"dir".equals(m.type))return false;
         }throw e;}
     }
+    @Override public long lockAgeSeconds(String path)throws Exception{
+        try{
+            JSONObject data=api("GET",u("/resources","path",path,"fields","type,modified"),200);
+            if(!"dir".equals(data.optString("type")))return -1;
+            try{return java.time.Duration.between(java.time.OffsetDateTime.parse(data.getString("modified")).toInstant(),java.time.Instant.now()).getSeconds();}
+            catch(Exception e){return -1;}
+        }catch(DiskError e){if(e.status==404)return -2;throw e;}
+    }
     @Override public void requireDir(String path)throws Exception{
         Meta value=meta(path);
         if(value==null)throw new IOException("Папка для файла приписок не найдена на Яндекс.Диске: "+path+". Создайте её вручную или исправьте app.date_suffixes_path в JSON.");

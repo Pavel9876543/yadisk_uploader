@@ -149,7 +149,7 @@ public final class MainActivity extends Activity {
     void showTab(int value){
         tab=value;content.removeAllViews();nav.removeAllViews();actions.clear();
         header.setText((config==null?"YadiskUploader":config.name)+" • "+installedVersion);
-        String[] tabs={"Загрузка","Настройки","Служебные данные"};
+        String[] tabs={"Загрузка","Настройки","Конфигурация"};
         for(int i=0;i<tabs.length;i++){final int index=i;Button b=button(tabs[i],()->{
             if(!busy&&!UploadService.state.busy)showTab(index);
         },i==tab);b.setTextSize(12);weight(nav,b);}
@@ -173,7 +173,14 @@ public final class MainActivity extends Activity {
         cancelUpload=button("Отменить загрузку",()->startService(new Intent(this,UploadService.class).setAction(UploadService.ACTION_CANCEL)),false);add(c,cancelUpload);
     }
     void buildSettings(){
-        LinearLayout c=card("Яндекс.Диск");
+        LinearLayout c;
+        c=card("Обновление программы");add(c,text("Установленная версия: "+installedVersion,14,MUTED));
+        updateStatusView=text(updateStatus,14,MUTED);add(c,updateStatusView);
+        updateProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);updateProgress.setMax(100);add(c,updateProgress);
+        updateButton=button("Обновить",this::checkUpdate,true);add(c,updateButton);actions.add(updateButton);
+        cancelRemote=button("Отменить сетевую операцию",()->{if(remoteCancel!=null){DiskClient.Cancellation current=remoteCancel;new Thread(current::cancel).start();}},false);add(c,cancelRemote);
+
+        c=card("Яндекс.Диск");
         tokenInput=input("OAuth-токен",token(this));tokenInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);add(c,tokenInput);
         LinearLayout r=row();
         Button save=button("Сохранить токен",()->{
@@ -205,30 +212,30 @@ public final class MainActivity extends Activity {
         registryInput=input("Приписка, например Рождество",registryDraft);track(registryInput,s->registryDraft=s);add(c,registryInput);
         Button saveDate=button("Сохранить на Яндекс.Диске",this::saveRegistry,true);add(c,saveDate);actions.add(saveDate);
         Button checkFolders=button("Проверить папки на выбранную дату",this::inspectFolders,false);add(c,checkFolders);actions.add(checkFolders);
+        Button recover=button("Снять зависшую блокировку",()->new AlertDialog.Builder(this).setTitle("Восстановление приписок")
+                .setMessage("Убедитесь, что другие устройства завершили редактирование. Будет снята только пустая блокировка старше 15 минут; файл приписок останется прежним.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Снять блокировку",(d,w)->{
+                    if(config!=null)remote(disk->new DateRegistry(config,disk).releaseStaleLock(),removed->{registryStatus=removed?"Блокировка снята. Теперь сохраните приписку.":"Блокировки нет.";showTab(1);});
+                }).show(),false);add(c,recover);actions.add(recover);
         registryStatusView=text(registryStatus,13,MUTED);add(c,registryStatusView);
 
-        c=card("Обновление программы");add(c,text("Установленная версия: "+installedVersion,14,MUTED));
-        updateStatusView=text(updateStatus,14,MUTED);add(c,updateStatusView);
-        updateProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);updateProgress.setMax(100);add(c,updateProgress);
-        updateButton=button("Обновить",this::checkUpdate,true);add(c,updateButton);actions.add(updateButton);
-        cancelRemote=button("Отменить сетевую операцию",()->{if(remoteCancel!=null){DiskClient.Cancellation current=remoteCancel;new Thread(current::cancel).start();}},false);add(c,cancelRemote);
     }
     void buildServiceData(){
-        LinearLayout c=card("JSON конфигурации");
-        add(c,text("Изменения действуют только на этом устройстве. Для общих приписок укажите одинаковый app.date_suffixes_path в Windows и Android.",13,MUTED));
-        add(c,text("Пути APK и файла версии меняются в app.android_apk_path и app.android_version_path. После правки нажмите «Проверить и сохранить JSON».",13,MUTED));
-        if(!configError.isEmpty())add(c,text(configError,14,0xFFB42318));
-        jsonInput=new EditText(this);jsonInput.setText(jsonDraft);jsonInput.setTextColor(TEXT);jsonInput.setTypeface(Typeface.MONOSPACE);
-        jsonInput.setTextSize(13);jsonInput.setGravity(Gravity.TOP|Gravity.START);
-        jsonInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        jsonInput.setHorizontallyScrolling(true);jsonInput.setMinLines(18);track(jsonInput,s->jsonDraft=s);add(c,jsonInput);
-        Button save=button("Проверить и сохранить JSON",()->saveConfig(jsonDraft),true);add(c,save);actions.add(save);
-        Button reset=button("Восстановить JSON из APK",()->new AlertDialog.Builder(this).setTitle("Восстановить настройки?")
-                .setMessage("Локальные изменения JSON будут удалены. Токен и папки сохранятся.")
-                .setNegativeButton("Отмена",null).setPositiveButton("Восстановить",(d,w)->{
-                    restoreBundled();
-                }).show(),false);add(c,reset);actions.add(reset);
-        add(c,text("Версия и идентификатор пакета берутся из установленного APK. Для изменения версии пересоберите приложение.",13,MUTED));
+        LinearLayout c=card("Конфигурация");
+        try{
+            ConfigurationForm form=new ConfigurationForm(this,jsonDraft,value->jsonDraft=value,this::saveConfig);
+            add(c,form);actions.add(form.saveButton);
+        }catch(Exception e){
+            add(c,text("Не удалось открыть форму: "+message(e),14,0xFFB42318));
+            jsonInput=new EditText(this);jsonInput.setText(jsonDraft);jsonInput.setMinLines(10);
+            jsonInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            track(jsonInput,value->jsonDraft=value);add(c,jsonInput);
+            Button save=button("Проверить и сохранить JSON",()->saveConfig(jsonDraft),true);add(c,save);actions.add(save);
+        }
+        Button discard=button("Отменить несохранённые изменения",()->{jsonDraft=configJson;showTab(2);},false);add(c,discard);actions.add(discard);
+        Button reset=button("Восстановить настройки из APK",()->new AlertDialog.Builder(this).setTitle("Восстановить настройки?")
+                .setMessage("Локальные изменения конфигурации будут заменены настройками из APK. Токен и папки сохранятся.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Восстановить",(d,w)->restoreBundled()).show(),false);add(c,reset);actions.add(reset);
     }
     void restoreBundled(){
         try{
@@ -238,10 +245,13 @@ public final class MainActivity extends Activity {
         }catch(Exception e){alert("Ошибка JSON",message(e));}
     }
     void saveConfig(String raw){
+        if(busy||UploadService.state.busy){alert("Конфигурация","Дождитесь завершения текущей операции.");return;}
         try{
             String normalized=normalizeInstalledMetadata(raw);AppConfig newConfig=AppConfig.parse(normalized);
+            if(!prefs.edit().putString("config_json_backup",configJson).putString("config_json",normalized).commit())
+                throw new IllegalStateException("Не удалось сохранить конфигурацию. Предыдущие настройки сохранены.");
             config=newConfig;configJson=normalized;jsonDraft=normalized;configError="";
-            prefs.edit().putString("config_json",normalized).apply();showTab(2);toast("JSON сохранён");
+            showTab(2);toast("Конфигурация сохранена");
         }catch(Exception e){alert("Ошибка JSON",message(e));}
     }
     void refresh(){

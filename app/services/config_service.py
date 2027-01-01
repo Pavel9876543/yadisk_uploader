@@ -240,6 +240,35 @@ class ConfigService:
         except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ConfigError(f"Не удалось прочитать {self.config_path}: {exc}") from exc
 
+    def load_document(self) -> dict:
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ConfigError("Конфигурация должна быть объектом JSON.")
+            return data
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ConfigError(f"Не удалось прочитать конфигурацию: {exc}") from exc
+
+    def save_document(self, data: dict, expected: dict) -> RoutingConfig:
+        result = parse_routing(data)
+        if self.load_document() != expected:
+            raise ConfigError("JSON изменён вне программы. Нажмите «Перечитать», затем повторите изменения.")
+        original = self.config_path.read_bytes()
+        payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        def replace(path, content):
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    file.write(content)
+                os.replace(temporary, path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        replace(self.config_path.with_name(self.config_path.name + ".bak"), original)
+        replace(self.config_path, payload)
+        return result
+
     def load_local_paths(self) -> dict[str, str]:
         try:
             with self.settings_path.open(encoding="utf-8") as file:

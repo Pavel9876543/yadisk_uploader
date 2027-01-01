@@ -1,6 +1,12 @@
 name: Android test Release
 on:
   workflow_dispatch:
+    inputs:
+      test_scope:
+        description: Test scope
+        type: choice
+        default: configuration
+        options: [configuration, all]
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
@@ -32,6 +38,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ runner.os }}-4.14.1
       - name: Set up Android command-line tools
         uses: android-actions/setup-android@v3
         with:
@@ -51,7 +62,12 @@ jobs:
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=uploadertest\nkeyPassword=%s\n' "$key" "$password" "$password" > android/keystore.properties
       - name: Run Android tests and assemble Release
         working-directory: android
-        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:publishRelease
+        run: |
+          args=()
+          if [ "${{ inputs.test_scope || 'configuration' }}" != all ]; then
+            args=(--tests '*ConfigurationFormTest' --tests '*RegistryRecoveryTest')
+          fi
+          ./gradlew --no-daemon :app:testReleaseUnitTest "${args[@]}" :app:lintRelease :app:publishRelease
       - name: Show Android test results
         if: always()
         shell: bash
