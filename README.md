@@ -169,7 +169,11 @@ python -m unittest discover -s tests -v
   "app": {
     "name": "YadiskUploader",
     "version": "1.1.3",
-    "update_path": "/Программы/YadiskUploader",
+    "update_path": "/Медиатека/Софт/Windows",
+    "windows_archive_path": "/Медиатека/Софт/Windows/YadiskUploader.zip",
+    "windows_version_path": "/Медиатека/Софт/Windows/YadiskUploader_версия.txt",
+    "android_apk_path": "/Медиатека/Софт/Windows/YadiskUploader_android.apk",
+    "android_version_path": "/Медиатека/Софт/Windows/YadiskUploader_android_версия.txt",
     "date_suffixes_path": "/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt"
   }
 }
@@ -180,8 +184,17 @@ python -m unittest discover -s tests -v
 - `version` — версия текущей сборки. Меняйте её перед каждой публикацией.
 - `date_suffixes_path` — полный путь к общему текстовому файлу приписок `.txt`.
   Папку для него создайте вручную заранее. Поле необязательно для старых JSON.
-- `update_path` — папка на Яндекс.Диске, от корня. Замените начальное значение
-  на нужный вам путь. Токен должен иметь права чтения этой папки.
+- Четыре поля `windows_archive_path`, `windows_version_path`, `android_apk_path`,
+  `android_version_path` — полные пути к файлам обновления. Их можно менять вручную
+  независимо друг от друга. При отсутствии ZIP, APK или файла версии появляется
+  ошибка «Приложение не найдено». Ошибки доступа и сети показываются отдельно.
+- В EXE правьте `_internal/config/config.json`: кнопка «Обновить» перечитывает пути.
+  При установке новой версии эти пути сохраняются. В Android откройте «Служебные
+  данные», исправьте JSON и нажмите «Проверить и сохранить JSON». Изменения
+  сохраняются локально и переживают обновление APK.
+- `update_path` — прежняя общая папка для совместимости со старым JSON. Если
+  полные пути заданы, используются именно они. Если поля отсутствуют, сохраняются
+  старые имена с `_version.txt` и `_android_version.txt`. Токен должен иметь права чтения файлов.
 - Программа сравнивает версии как строки: любое отличие, в том числе более
   старая версия, предлагается к установке после подтверждения.
 
@@ -214,10 +227,10 @@ dist/
       config/config.json
       updater/install_update.ps1
       ... все библиотеки, DLL и файлы PyInstaller ...
-  YadiskUploader_version.txt
+  YadiskUploader_версия.txt
 ```
 
-`YadiskUploader_version.txt` создаётся автоматически из версии в JSON.
+`YadiskUploader_версия.txt` создаётся автоматически из версии в JSON.
 Запустите EXE и убедитесь, что приложение работает и отображает нужную версию.
 
 ### 3. Подготовьте ZIP вручную
@@ -246,7 +259,7 @@ YadiskUploader.zip
 
 ```powershell
 $hash = (Get-FileHash .\dist\YadiskUploader.zip -Algorithm SHA256).Hash.ToLower()
-Add-Content -Encoding utf8 .\dist\YadiskUploader_version.txt "sha256=$hash"
+Add-Content -Encoding utf8 .\dist\YadiskUploader_версия.txt "sha256=$hash"
 ```
 
 Но достаточно и одной строки с версией, например `1.0.1`.
@@ -258,7 +271,7 @@ Add-Content -Encoding utf8 .\dist\YadiskUploader_version.txt "sha256=$hash"
 ```text
 /Программы/YadiskUploader/
   YadiskUploader.zip
-  YadiskUploader_version.txt
+  YadiskUploader_версия.txt
 ```
 
 Сначала полностью загрузите архив, затем файл версии. Имена должны точно
@@ -279,7 +292,7 @@ Add-Content -Encoding utf8 .\dist\YadiskUploader_version.txt "sha256=$hash"
 Если запуск не удался, запустите её обычным ярлыком.
 
 Токен и локальные папки сохранены в AppData и не заменяются обновлением.
-JSON правил внутри новой сборки заменяет старый JSON, поэтому публикуйте его
+Пути обновления из текущего JSON сохраняются, остальные правила берутся из новой сборки. Публикуйте JSON
 с актуальными маршрутами, форматами и приписками. Не публикуйте обновления
 в папку, доступную на запись посторонним. SHA-256 проверяет целостность,
 но не заменяет цифровую подпись: доверие к сборке основано на вашем аккаунте
@@ -354,7 +367,7 @@ cd android
 ```text
 Сборка Android/
   YadiskUploader_android.apk
-  YadiskUploader_android_version.txt
+  YadiskUploader_android_версия.txt
 ```
 
 ### Подпись тестовых сборок GitHub Actions
@@ -371,7 +384,7 @@ APK с другим ключом Android не установит поверх п
 
 ### Обновление Android
 
-Загрузите в ту же папку `app.update_path` сначала APK, затем файл версии.
+Загрузите сначала APK по `app.android_apk_path`, затем файл версии по `app.android_version_path`.
 Архив для Android не нужен. Рядом могут находиться Windows ZIP, файл
 версии Windows и общий файл приписок — у них разные имена.
 При желании добавьте вторую строку `sha256=<хеш APK>` в файл версии.

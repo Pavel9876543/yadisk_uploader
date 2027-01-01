@@ -216,6 +216,7 @@ public final class MainActivity extends Activity {
     void buildServiceData(){
         LinearLayout c=card("JSON конфигурации");
         add(c,text("Изменения действуют только на этом устройстве. Для общих приписок укажите одинаковый app.date_suffixes_path в Windows и Android.",13,MUTED));
+        add(c,text("Пути APK и файла версии меняются в app.android_apk_path и app.android_version_path. После правки нажмите «Проверить и сохранить JSON».",13,MUTED));
         if(!configError.isEmpty())add(c,text(configError,14,0xFFB42318));
         jsonInput=new EditText(this);jsonInput.setText(jsonDraft);jsonInput.setTextColor(TEXT);jsonInput.setTypeface(Typeface.MONOSPACE);
         jsonInput.setTextSize(13);jsonInput.setGravity(Gravity.TOP|Gravity.START);

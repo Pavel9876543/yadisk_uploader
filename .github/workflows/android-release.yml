@@ -85,7 +85,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           apks=("Сборка Android/"*.apk)
-          versions=("Сборка Android/"*_android_version.txt)
+          versions=("Сборка Android/"*.txt)
           test "${#apks[@]}" -eq 1
           test "${#versions[@]}" -eq 1
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "${apks[0]}"
@@ -97,7 +97,7 @@ jobs:
           name: android-test-release
           path: |
             Сборка Android/*.apk
-            Сборка Android/*_android_version.txt
+            Сборка Android/*.txt
           if-no-files-found: error
 
   publish:
@@ -119,7 +119,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           apks=("Сборка Android/"*.apk)
-          versions=("Сборка Android/"*_android_version.txt)
+          versions=("Сборка Android/"*.txt)
           test "${#apks[@]}" -eq 1
           test "${#versions[@]}" -eq 1
           version="$(head -n 1 "${versions[0]}")"

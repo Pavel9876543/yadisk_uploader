@@ -349,8 +349,10 @@ class DiskClient implements DateRegistry.Store {
             }
         });
     }
+    static final class MissingFile extends IOException{MissingFile(String path){super(path);}}
     void downloadTo(String path,File file,Progress progress)throws Exception{
-        Meta m=meta(path);if(m==null||m.size<=0||!"file".equals(m.type))throw new IOException("Файл обновления не найден");
+        Meta m=meta(path);if(m==null||!"file".equals(m.type))throw new MissingFile(path);
+        if(m.size<=0)throw new IOException("Файл обновления пуст");
         if(file.getParentFile().getUsableSpace()<m.size)throw new IOException("Недостаточно места для скачивания");
         retry(()->{try(FileOutputStream out=new FileOutputStream(file)){download(path,out,m.size,progress);}return null;});
     }

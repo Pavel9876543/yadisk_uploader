@@ -119,3 +119,13 @@ compile_android.bat — сборка APK в папку «Сборка Android» 
 При сборке окно не закрывается само. Журналы: compile_windows.log, compile_android.log.
 Видео передаются строго по одному: временное имя без расширения, затем имя.mp4 на Диске.
 Переименование не меняет кодек. Фото, аудио и другие файлы остаются параллельными.
+
+Пути обновлений задаются в разделе app файла JSON:
+windows_archive_path = /Медиатека/Софт/Windows/YadiskUploader.zip
+windows_version_path = /Медиатека/Софт/Windows/YadiskUploader_версия.txt
+android_apk_path = /Медиатека/Софт/Windows/YadiskUploader_android.apk
+android_version_path = /Медиатека/Софт/Windows/YadiskUploader_android_версия.txt
+В EXE меняйте _internal/config/config.json вручную; кнопка «Обновить» перечитывает пути.
+В Android меняйте JSON во вкладке «Служебные данные» и нажимайте «Проверить и сохранить JSON».
+Если ZIP, APK или файл версии не найден: «Приложение не найдено».
+Пути сохраняются при обновлении. Для обновлений Android используйте один постоянный ключ подписи.

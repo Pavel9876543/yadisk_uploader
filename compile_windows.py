@@ -5,7 +5,7 @@ import subprocess
 import sys
 import json
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "app"))
@@ -53,7 +53,7 @@ def build():
         if json.loads(marker.read_text(encoding="utf-8")) != {"name": app.name, "version": app.version}:
             raise RuntimeError("Packaged application self-test failed")
     print("Packaged GUI self-test passed (PyQt5, Qt platform plugin, config and window).")
-    version_file = ROOT / "dist" / f"{app.name}_version.txt"
+    version_file = ROOT / "dist" / PurePosixPath(app.windows_version_file).name
     version_file.write_text(app.version + "\n", encoding="utf-8")
     print(f"Application: {output}")
     print(f"Version file: {version_file}")

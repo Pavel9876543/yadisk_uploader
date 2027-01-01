@@ -72,10 +72,10 @@ tasks.named('preBuild').configure { dependsOn syncConfig }
             copy {
                 from apk
                 into output
-                rename { "${programName}_android.apk" }
+                rename { (sharedConfig.app.android_apk_path ?: "${programName}_android.apk").tokenize('/').last() }
             }
-            new File(output, "${programName}_android_version.txt").setText(programVersion + '\n', 'UTF-8')
-            println "APK: ${new File(output, programName + '_android.apk')}"
+            new File(output, (sharedConfig.app.android_version_path ?: "${programName}_android_version.txt").tokenize('/').last()).setText(programVersion + '\n', 'UTF-8')
+            println "APK folder: ${output}"
         }
     }
 }

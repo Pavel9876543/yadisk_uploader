@@ -60,6 +60,26 @@ class AppInfo:
     version: str
     update_path: str
     date_suffixes_path: str | None = None
+    windows_archive_path: str | None = None
+    windows_version_path: str | None = None
+    android_apk_path: str | None = None
+    android_version_path: str | None = None
+
+    @property
+    def windows_archive(self) -> str:
+        return self.windows_archive_path or f"{self.update_path.rstrip('/')}/{self.name}.zip"
+
+    @property
+    def windows_version_file(self) -> str:
+        return self.windows_version_path or f"{self.update_path.rstrip('/')}/{self.name}_version.txt"
+
+    @property
+    def android_apk(self) -> str:
+        return self.android_apk_path or f"{self.update_path.rstrip('/')}/{self.name}_android.apk"
+
+    @property
+    def android_version_file(self) -> str:
+        return self.android_version_path or f"{self.update_path.rstrip('/')}/{self.name}_android_version.txt"
 
     @property
     def registry_path(self) -> str:
@@ -122,7 +142,21 @@ def parse_app_info(data) -> AppInfo:
             raise ConfigError("app.date_suffixes_path: укажите полный путь к текстовому файлу .txt от корня Яндекс.Диска.")
     if any(ord(char) < 32 or ord(char) == 127 for char in path):
         raise ConfigError("app.update_path: путь содержит управляющие символы.")
-    return AppInfo(name, version, path.rstrip("/") or "/", registry_path)
+    updates = {}
+    for key, suffix in (("windows_archive_path", ".zip"), ("windows_version_path", ".txt"),
+                        ("android_apk_path", ".apk"), ("android_version_path", ".txt")):
+        if key not in data:
+            continue
+        value = _text(data, key)
+        basename = value.rsplit("/", 1)[-1]
+        if (not value.startswith("/") or "\\" in value
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)
+                or any(part in (".", "..") for part in value.split("/"))
+                or not valid_windows_name(basename) or len(basename) <= len(suffix)
+                or not basename.lower().endswith(suffix)):
+            raise ConfigError(f"app.{key}: укажите полный путь к файлу {suffix} от корня Яндекс.Диска.")
+        updates[key] = value
+    return AppInfo(name, version, path.rstrip("/") or "/", registry_path, **updates)
 
 
 def parse_routing(data) -> RoutingConfig:
