@@ -2,6 +2,7 @@ from datetime import date
 from pathlib import Path
 from threading import Event
 from time import monotonic
+import os
 import shutil
 
 from PyQt5.QtCore import QDate, QLocale, QThread, Qt, pyqtSignal
@@ -20,6 +21,7 @@ from services.env_service import EnvService
 from services.path_validator import PathValidator
 from services.date_suffix_service import DateSuffixService, SuffixServiceError
 from services.update_service import UpdateCancelled, UpdateError, UpdateService, is_frozen_windows
+from services.settings_transfer import SettingsTransfer, atomic_write, parse_settings, download_settings, MAX_BYTES
 from utils.error_translator import translate_exception
 
 from .help_dialog import HelpDialog
@@ -92,7 +94,9 @@ class SuffixThread(QThread):
 
     def run(self):
         try:
-            if self.action == "lookup":
+            if self.action == "settings":
+                self.value = download_settings(self.service.app, self.suffix)
+            elif self.action == "lookup":
                 self.value = self.service.lookup(self.day)
             elif self.action == "inspect":
                 self.value = self.service.inspect(self.day, self.destinations)
@@ -196,15 +200,121 @@ class MainWindow(QWidget):
         help_button.clicked.connect(lambda: HelpDialog(self).exec_())
         header.addWidget(help_button)
         root.addLayout(header)
+        self.operation_panel = QWidget()
+        operation_layout = QVBoxLayout(self.operation_panel)
+        operation_layout.setContentsMargins(0, 0, 0, 0)
+        self.operation_label = self._hint("")
+        self.operation_progress = QProgressBar()
+        operation_layout.addWidget(self.operation_label)
+        operation_layout.addWidget(self.operation_progress)
+        self.operation_panel.hide()
+        root.addWidget(self.operation_panel)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._upload_tab(), "Загрузка")
         self.tabs.addTab(self._settings_tab(), "Настройки")
-        self.configuration_editor = ConfigurationEditor(self.config_service, self._before_config_save, self._config_saved)
+        self.configuration_editor = ConfigurationEditor(self.config_service, self._before_config_save, self._config_saved,
+                                                        on_complete=self._operation_finished,
+                                                        transfer_actions=(self._export_settings, self._import_settings, self._download_settings))
         self.tabs.addTab(self.configuration_editor, "Конфигурация")
         self.tabs.tabBar().setElideMode(Qt.ElideNone)
         self.tabs.tabBar().setUsesScrollButtons(True)
         root.addWidget(self.tabs, 1)
+
+    def _operation_started(self, title, percent=None):
+        self.operation_label.setText(title)
+        self.operation_progress.setRange(0, 0 if percent is None else 100)
+        if percent is not None:
+            self.operation_progress.setValue(max(0, min(100, percent)))
+        self.operation_panel.show()
+
+    def _operation_finished(self):
+        self.operation_progress.setRange(0, 100)
+        self.operation_progress.setValue(0)
+        self.operation_panel.hide()
+
+    def _settings_transfer(self):
+        return SettingsTransfer(self.config_service, self.env_service)
+
+    def _export_settings(self):
+        if self._selection_locked():
+            return False
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт настроек (содержит токен)", "YadiskUploader_settings.json", "JSON (*.json)")
+        if not path:
+            return False
+        self._operation_started("Экспорт настроек…")
+        try:
+            transfer = self._settings_transfer()
+            protected = (self.config_service.config_path, self.config_service.settings_path,
+                         self.env_service.env_path, transfer.profiles_path,
+                         self.config_service.config_path.with_name(self.config_service.config_path.name + ".bak"))
+            if Path(path).resolve() in {file.resolve() for file in protected}:
+                raise ConfigError("Выберите отдельный файл для экспорта, чтобы не заменить рабочие настройки программы.")
+            if not self._save_paths():
+                raise ConfigError("Не удалось сохранить локальные папки.")
+            atomic_write(Path(path), transfer.export())
+            QMessageBox.information(self, "Экспорт", "Все настройки сохранены в JSON. Файл содержит токен Яндекс.Диска.")
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Экспорт", str(exc))
+            return False
+        finally:
+            self._operation_finished()
+
+    def _import_settings(self):
+        if self._selection_locked():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт настроек", "", "JSON (*.json)")
+        if not path:
+            return
+        self._operation_started("Проверка JSON настроек…")
+        try:
+            with open(path, "rb") as file:
+                data = parse_settings(file.read(MAX_BYTES + 1))
+        except Exception as exc:
+            QMessageBox.warning(self, "Импорт", str(exc))
+            return
+        finally:
+            self._operation_finished()
+        self._confirm_settings_import(data)
+
+    def _download_settings(self):
+        if not self.app_info or self._selection_locked():
+            return
+        self._start_suffix_task("settings", self.registry_date, self.env_service.load_token(),
+                                callback=self._confirm_settings_import)
+
+    def _confirm_settings_import(self, data):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Импорт настроек")
+        dialog.setText("Импорт заменит текущую конфигурацию и настройки этой платформы. "
+                       "Рекомендуется сначала экспортировать текущие данные. Продолжить?")
+        export = dialog.addButton("Сначала экспортировать…", QMessageBox.ActionRole)
+        apply = dialog.addButton("Импортировать", QMessageBox.AcceptRole)
+        dialog.addButton("Отмена", QMessageBox.RejectRole)
+        dialog.setDefaultButton(export)
+        dialog.exec_()
+        if dialog.clickedButton() is export:
+            if self._export_settings():
+                self._confirm_settings_import(data)
+        elif dialog.clickedButton() is apply:
+            self._apply_settings_import(data)
+
+    def _apply_settings_import(self, data):
+        if self._selection_locked():
+            return
+        self._operation_started("Импорт настроек…")
+        try:
+            config = self._settings_transfer().apply(data)
+            self.local_paths = self.config_service.load_local_paths()
+            self._config_saved(config)
+            self.token_input.setText(self.env_service.load_token())
+            self.configuration_editor.reload()
+            QMessageBox.information(self, "Импорт", "Настройки импортированы. Папки другой платформы сохранены в экспорте отдельно.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Импорт", str(exc))
+        finally:
+            self._operation_finished()
 
     @staticmethod
     def _hint(text):
@@ -233,17 +343,24 @@ class MainWindow(QWidget):
         content.addWidget(heading)
         self.source_input = QLineEdit()
         self.source_input.setPlaceholderText("Выберите папку или файлы")
-        self.source_input.textChanged.connect(lambda _: setattr(self, "_source_files", ()))
         self.source_input.setClearButtonEnabled(True)
         self.browse_button = QPushButton("Папка…")
-        self.browse_button.clicked.connect(lambda: self._browse(self.source_input))
+        self.browse_button.clicked.connect(self._browse_source_folder)
         row = QHBoxLayout()
         row.addWidget(self.source_input, 1)
         row.addWidget(self.browse_button)
         self.files_button = QPushButton("Файлы…")
         self.files_button.clicked.connect(self._browse_files)
         row.addWidget(self.files_button)
+        self.clear_source_button = QPushButton("Очистить")
+        self.clear_source_button.clicked.connect(self._clear_source)
+        row.addWidget(self.clear_source_button)
         content.addLayout(row)
+        self.file_list = QScrollArea()
+        self.file_list.setWidgetResizable(True)
+        self.file_list.setMaximumHeight(150)
+        self.file_list.hide()
+        content.addWidget(self.file_list)
         content.addWidget(self._hint("Если поле пустое, будет использована папка по умолчанию для выбранного типа файлов."))
         self.send_button = QPushButton("Отправить")
         self.send_button.setObjectName("Send")
@@ -397,6 +514,7 @@ class MainWindow(QWidget):
             raise ConfigError("Дождитесь завершения текущей операции.")
         if not self._save_paths():
             raise ConfigError("Сначала сохраните локальные папки.")
+        self._operation_started("Сохранение конфигурации…")
 
     def _config_saved(self, config):
         token = self.token_input.text()
@@ -425,10 +543,71 @@ class MainWindow(QWidget):
                 self._save_paths()
 
     def _browse_files(self):
+        if self._selection_locked():
+            return
         names, _ = QFileDialog.getOpenFileNames(self, "Выберите один или несколько файлов", "", "Все файлы (*)")
         if names:
-            self.source_input.setText(names[0] if len(names) == 1 else f"Выбрано файлов: {len(names)}")
-            self._source_files = tuple(Path(name) for name in names)
+            self._add_source_files(names)
+
+    def _selection_locked(self):
+        return bool(self.upload_in_progress or self._suffix_thread or self._update_thread or self._token_check)
+
+    def _add_source_files(self, names):
+        selected = list(self._source_files)
+        known = {os.path.normcase(os.path.abspath(path)) for path in selected}
+        for name in names:
+            path = Path(name)
+            identity = os.path.normcase(os.path.abspath(path))
+            if identity not in known:
+                selected.append(path)
+                known.add(identity)
+        self._source_files = tuple(selected)
+        self._render_source_files()
+
+    def _render_source_files(self):
+        self.source_input.setReadOnly(bool(self._source_files))
+        self.source_input.setText(f"Выбрано файлов: {len(self._source_files)}" if self._source_files else "")
+        old = self.file_list.takeWidget()
+        if old is not None:
+            old.deleteLater()
+        page = QWidget()
+        rows = QVBoxLayout(page)
+        self.remove_file_buttons = []
+        for path in self._source_files:
+            row = QHBoxLayout()
+            name = QLabel(path.name)
+            name.setToolTip(str(path))
+            name.setWordWrap(True)
+            row.addWidget(name, 1)
+            remove = QPushButton("×")
+            remove.setFixedWidth(40)
+            remove.setToolTip(f"Убрать из списка: {path.name}")
+            remove.clicked.connect(lambda checked=False, item=path: self._remove_source_file(item))
+            self.remove_file_buttons.append(remove)
+            row.addWidget(remove)
+            rows.addLayout(row)
+        self.file_list.setWidget(page)
+        self.file_list.setVisible(bool(self._source_files))
+
+    def _remove_source_file(self, path):
+        if not self._selection_locked():
+            self._source_files = tuple(item for item in self._source_files if item != path)
+            self._render_source_files()
+
+    def _clear_source(self):
+        if not self._selection_locked():
+            self._source_files = ()
+            self._render_source_files()
+
+    def _browse_source_folder(self):
+        if self._selection_locked():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку с файлами",
+                                                  "" if self._source_files else self.source_input.text())
+        if folder:
+            self._source_files = ()
+            self._render_source_files()
+            self.source_input.setText(folder)
 
     def _pick_source(self, label):
         choice, ok = QInputDialog.getItem(self, "Источник файлов",
@@ -437,7 +616,9 @@ class MainWindow(QWidget):
             return "", ()
         if choice == "Отдельные файлы":
             names, _ = QFileDialog.getOpenFileNames(self, "Выберите файлы", "", "Все файлы (*)")
-            return "", tuple(Path(name) for name in names)
+            if names:
+                self._add_source_files(names)
+            return "", self._source_files
         return QFileDialog.getExistingDirectory(self, f"Выберите папку: {label}"), ()
 
     def _set_registry_enabled(self, enabled):
@@ -474,13 +655,19 @@ class MainWindow(QWidget):
         self.token_check_button.setEnabled(False)
         self.token_save_button.setEnabled(False)
         self._set_registry_enabled(False)
+        self._operation_started({"save": "Сохранение приписки…", "lookup": "Чтение приписки…",
+                                 "inspect": "Проверка папок…", "rename": "Переименование папки…",
+                                 "unlock": "Снятие зависшей блокировки…", "settings": "Скачивание JSON настроек…"}.get(action, "Работа с приписками…"))
         if for_upload:
             self.current_state_label.setText("Проверка приписки на Яндекс.Диске…")
+        elif action == "settings":
+            self.configuration_editor.status.setText("Скачивание JSON настроек…")
         else:
             self.registry_status.setText("Обращение к Яндекс.Диску…")
         self._suffix_thread.start()
 
     def _suffix_finished(self):
+        self._operation_finished()
         worker, self._suffix_thread = self._suffix_thread, None
         callback, self._suffix_callback = self._suffix_callback, None
         self._set_busy(False)
@@ -491,13 +678,17 @@ class MainWindow(QWidget):
         value, error = worker.value, worker.error
         worker.deleteLater()
         if error:
-            if self._suffix_for_upload:
+            if worker.action == "settings":
+                self.configuration_editor.status.setText(error)
+            elif self._suffix_for_upload:
                 self.current_state_label.setText("Не удалось проверить приписку")
                 self.current_detail_label.setText("Загрузка отменена, чтобы не отправить файлы в неверную папку.")
             else:
                 self.registry_status.setText(error)
-            QMessageBox.warning(self, "Приписки", error)
+            QMessageBox.warning(self, "Настройки" if worker.action == "settings" else "Приписки", error)
             return
+        if worker.action == "settings":
+            self.configuration_editor.status.setText("JSON настроек скачан и проверен.")
         if callback is not None:
             callback(value)
 
@@ -594,6 +785,7 @@ class MainWindow(QWidget):
         self.update_button.setEnabled(False)
         self._set_registry_enabled(False)
         self.token_status.setText("Проверка соединения…")
+        self._operation_started("Проверка токена Яндекс.Диска…")
         self._token_check = TokenCheck(self.env_service, token, self)
         self._token_check.result.connect(self._token_result)
         self._token_check.finished.connect(self._token_check_finished)
@@ -603,6 +795,7 @@ class MainWindow(QWidget):
         self.token_status.setText(error or ("Соединение установлено." if valid else "Неверный токен."))
 
     def _token_check_finished(self):
+        self._operation_finished()
         self.token_check_button.setEnabled(True)
         self.update_button.setEnabled(self.app_info is not None and self._update_thread is None)
         self._token_check.deleteLater()
@@ -638,6 +831,7 @@ class MainWindow(QWidget):
         self._start_update_thread(UpdateService(app_info, token, config_path=self.config_service.config_path))
 
     def _start_update_thread(self, service, release=None):
+        self._operation_started("Скачивание и проверка обновления…" if release else "Проверка обновлений…")
         self._set_update_busy(True)
         self._update_thread = UpdateThread(service, release, self)
         self._update_thread.progress.connect(self._update_progress_changed)
@@ -652,6 +846,7 @@ class MainWindow(QWidget):
         self.update_progress.setValue(percent)
         self.update_progress.setFormat(f"{phase}: %p%")
         self.update_status.setText(phase)
+        self._operation_started(phase, percent if total else None)
 
     def _cancel_update(self):
         if self._update_thread is not None:
@@ -660,6 +855,7 @@ class MainWindow(QWidget):
             self.update_status.setText("Отмена обновления…")
 
     def _update_finished(self):
+        self._operation_finished()
         worker = self._update_thread
         self._update_thread = None
         value, error, cancelled = worker.value, worker.error, worker.cancelled
@@ -819,6 +1015,10 @@ class MainWindow(QWidget):
         self.upload_queue.add_task(task)
 
     def _set_busy(self, busy):
+        self.file_list.setEnabled(not busy)
+        self.clear_source_button.setEnabled(not busy)
+        if busy:
+            self._operation_started("Подготовка загрузки и поиск файлов…")
         self.send_button.setEnabled(not busy and self.config is not None)
         self.source_input.setEnabled(not busy)
         self.browse_button.setEnabled(not busy)
@@ -831,10 +1031,12 @@ class MainWindow(QWidget):
         self.upload_worker.cancel()
         self.cancel_button.setEnabled(False)
         self.current_state_label.setText("Отмена загрузки…")
+        self._operation_started("Отмена загрузки…")
 
     def on_task_started(self, task):
         if not self._closing and self.cancel_button.isEnabled():
             self.current_state_label.setText("Подготовка загрузки")
+            self._operation_started("Подготовка загрузки…")
 
     def on_task_progress(self, task, uploaded, total):
         if self._closing or not self.cancel_button.isEnabled():
@@ -844,10 +1046,12 @@ class MainWindow(QWidget):
         self.progress_bar.setValue(percent)
         self.progress_bar.setFormat(f"{percent}%")
         self.current_state_label.setText("Загрузка")
+        self._operation_started("Загрузка файлов на Яндекс.Диск", percent if total else None)
         self.current_detail_label.setText(
             f"{task.label} · {self._format_size(uploaded)} / {self._format_size(total)}")
 
     def _finish(self, state, detail, success=False):
+        self._operation_finished()
         self.upload_in_progress = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100 if success else 0)

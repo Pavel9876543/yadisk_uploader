@@ -25,7 +25,7 @@ final class ConfigurationForm extends LinearLayout {
         {"name","Название программы"},{"update_path","Общая папка обновлений"},
         {"windows_archive_path","ZIP для Windows"},{"windows_version_path","Файл версии Windows"},
         {"android_apk_path","APK для Android"},{"android_version_path","Файл версии Android"},
-        {"date_suffixes_path","Общий файл приписок"}};
+        {"date_suffixes_path","Общий файл приписок"},{"settings_path","JSON настроек на Яндекс.Диске"}};
 
     ConfigurationForm(Context context,String raw,Consumer<String> changed,Consumer<String> save)throws Exception{
         super(context);setOrientation(VERTICAL);document=new JSONObject(raw);this.changed=changed;this.save=save;

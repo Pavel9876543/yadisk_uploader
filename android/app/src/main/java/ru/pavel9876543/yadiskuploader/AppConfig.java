@@ -43,18 +43,19 @@ final class AppConfig {
         Question(String question, List<Option> options) {this.question=question;this.options=options;}
     }
     final String name, version, updatePath, registryPath;
-    final String windowsArchivePath,windowsVersionPath,androidApkPath,androidVersionPath;
+    final String windowsArchivePath,windowsVersionPath,androidApkPath,androidVersionPath,settingsPath;
     final Question root;
     final List<Destination> destinations;
     final List<String> presets;
     final boolean askSuffix;
 
     private AppConfig(String name, String version, String updatePath, String registryPath,
-                      String windowsArchivePath,String windowsVersionPath,String androidApkPath,String androidVersionPath,Question root,
+                      String windowsArchivePath,String windowsVersionPath,String androidApkPath,String androidVersionPath,String settingsPath,Question root,
                       List<Destination> destinations, List<String> presets, boolean askSuffix) {
         this.name=name;this.version=version;this.updatePath=updatePath;this.registryPath=registryPath;this.root=root;
         this.windowsArchivePath=windowsArchivePath;this.windowsVersionPath=windowsVersionPath;
         this.androidApkPath=androidApkPath;this.androidVersionPath=androidVersionPath;
+        this.settingsPath=settingsPath;
         this.destinations=destinations;this.presets=presets;this.askSuffix=askSuffix;
     }
     static AppConfig parse(String json) throws Exception {
@@ -88,6 +89,7 @@ final class AppConfig {
                 updateFile(app,"windows_version_path",base+"_version.txt",".txt"),
                 updateFile(app,"android_apk_path",base+"_android.apk",".apk"),
                 updateFile(app,"android_version_path",base+"_android_version.txt",".txt"),
+                updateFile(app,"settings_path",registryPath.substring(0,registryPath.lastIndexOf('/')+1)+name+"_settings.json",".json"),
                 root,new ArrayList<>(destinations.values()),presets,(Boolean)flag);
     }
     private static String updateFile(JSONObject app,String key,String fallback,String extension)throws Exception{

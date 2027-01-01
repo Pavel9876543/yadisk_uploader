@@ -1,13 +1,14 @@
 {
   "app": {
     "name": "YadiskUploader",
-    "version": "1.1.4",
+    "version": "1.1.5",
     "update_path": "/Медиатека/Софт/Windows",
-    "date_suffixes_path": "/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt",
+    "date_suffixes_path": "/Медиатека/Программные_данные/YadiskUploader_date_suffixes.txt",
     "windows_archive_path": "/Медиатека/Софт/Windows/YadiskUploader.zip",
     "windows_version_path": "/Медиатека/Софт/Windows/YadiskUploader_версия.txt",
-    "android_apk_path": "/Медиатека/Софт/Windows/YadiskUploader_android.apk",
-    "android_version_path": "/Медиатека/Софт/Windows/YadiskUploader_android_версия.txt"
+    "android_apk_path": "/Медиатека/Софт/Android/YadiskUploader_android.apk",
+    "android_version_path": "/Медиатека/Софт/Android/YadiskUploader_android_версия.txt",
+    "settings_path": "/Медиатека/Программные_данные/YadiskUploader/YadiskUploader_settings.json"
   },
   "question": "Какой тип файлов вы отправляете?",
   "options": [
@@ -101,6 +102,6 @@
   "ask_date_suffix": false,
   "android": {
     "application_id": "ru.pavel9876543.yadiskuploader",
-    "version_code": 5
+    "version_code": 6
   }
 }

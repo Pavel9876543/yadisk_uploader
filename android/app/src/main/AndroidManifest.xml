@@ -19,5 +19,7 @@
                  android:foregroundServiceType="dataSync"/>
         <provider android:name=".ApkProvider" android:authorities="${applicationId}.updates"
                   android:exported="false" android:grantUriPermissions="true"/>
+        <provider android:name=".SettingsProvider" android:authorities="${applicationId}.settings"
+                  android:exported="false" android:grantUriPermissions="true"/>
     </application>
 </manifest>

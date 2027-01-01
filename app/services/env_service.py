@@ -22,9 +22,9 @@ class EnvService:
             candidates.append(LEGACY_ENV_PATH)
         for path in candidates:
             if path.exists():
-                token = dotenv_values(path).get(TOKEN_KEY)
-                if token:
-                    token = token.strip()
+                values = dotenv_values(path)
+                if TOKEN_KEY in values:
+                    token = (values[TOKEN_KEY] or "").strip()
                     os.environ[TOKEN_KEY] = token
                     return token
 

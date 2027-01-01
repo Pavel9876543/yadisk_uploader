@@ -5,8 +5,8 @@ on:
       test_scope:
         description: Test scope
         type: choice
-        default: configuration
-        options: [configuration, all]
+        default: updates
+        options: [updates, configuration, all]
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: android-test-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -61,13 +61,30 @@ jobs:
           keytool -genkeypair -noprompt -keystore "$key" -storepass "$password" -keypass "$password" -alias uploadertest -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=YadiskUploader CI Test Release'
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=uploadertest\nkeyPassword=%s\n' "$key" "$password" "$password" > android/keystore.properties
       - name: Run Android tests and assemble Release
+        timeout-minutes: 6
         working-directory: android
         run: |
           args=()
-          if [ "${{ inputs.test_scope || 'configuration' }}" != all ]; then
+          scope="${{ inputs.test_scope || 'updates' }}"
+          if [ "$scope" = configuration ]; then
             args=(--tests '*ConfigurationFormTest' --tests '*RegistryRecoveryTest')
+          elif [ "$scope" != all ]; then
+            args=(--tests '*RedirectTransferTest' --tests '*SettingsTransferTest' --tests '*SelectionProgressTest' --tests '*AndroidUpdateTest')
           fi
-          ./gradlew --no-daemon :app:testReleaseUnitTest "${args[@]}" :app:lintRelease :app:publishRelease
+          ./gradlew --no-daemon :app:testReleaseUnitTest "${args[@]}" :app:lintRelease :app:publishRelease &
+          build_pid=$!
+          (
+            sleep 180
+            if kill -0 "$build_pid" 2>/dev/null; then
+              echo 'Android build is still running; collecting JVM thread diagnostics'
+              jps -l | while read -r pid name; do
+                case "$name" in *GradleWorkerMain|*GradleDaemon) jstack "$pid" || true;; esac
+              done
+            fi
+          ) &
+          watchdog_pid=$!
+          trap 'kill "$watchdog_pid" 2>/dev/null || true' EXIT
+          wait "$build_pid"
       - name: Show Android test results
         if: always()
         shell: bash

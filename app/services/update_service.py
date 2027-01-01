@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 import yadisk
 
-from services.config_service import AppInfo, ConfigService, parse_routing, valid_windows_name
+from services.config_service import AppInfo, ConfigService, migrate_update_locations, parse_routing, valid_windows_name
 
 CHUNK_SIZE = 1024 * 1024
 MAX_VERSION_BYTES = 4096
@@ -278,17 +278,19 @@ class UpdateService:
             if self.config_path is not None:
                 previous = ConfigService(self.config_path).load_document()
                 parse_routing(previous)
+                migrate_update_locations(previous, config)
                 previous.setdefault("app", {})["version"] = config["app"]["version"]
                 if "android" in config:
                     previous.setdefault("android", {})["version_code"] = config["android"]["version_code"]
                 config = previous
-            config["app"]["update_path"] = self.app.update_path
-            for key in ("windows_archive_path", "windows_version_path", "android_apk_path", "android_version_path"):
-                value = getattr(self.app, key)
-                if value is None:
-                    config["app"].pop(key, None)
-                else:
-                    config["app"][key] = value
+            else:
+                config["app"]["update_path"] = self.app.update_path
+                for key in ("windows_archive_path", "windows_version_path", "android_apk_path", "android_version_path"):
+                    value = getattr(self.app, key)
+                    if value is None:
+                        config["app"].pop(key, None)
+                    else:
+                        config["app"][key] = value
             config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             archive.unlink()
             check_cancel()
