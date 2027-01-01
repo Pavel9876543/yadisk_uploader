@@ -86,7 +86,10 @@ public class SelectionProgressTest {
         org.json.JSONObject changed=new org.json.JSONObject(SettingsTransferTest.config());changed.getJSONObject("app").put("version","99.0.0").put("date_suffixes_path","/Мои/Даты.txt");
         activity.confirmSettingsImport(SettingsTransfer.parse(changed.toString()));
         assertFalse(activity.getSharedPreferences("yadisk_private",Context.MODE_PRIVATE).contains("config_json_backup"));
-        ShadowAlertDialog.getLatestAlertDialog().getButton(DialogInterface.BUTTON_POSITIVE).performClick();awaitWork();
+        ShadowAlertDialog.getLatestAlertDialog().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        // AlertDialog dispatches its button listener through the main looper before starting the worker.
+        for(int i=0;i<100&&!(Boolean)get(activity,"busy");i++)Shadows.shadowOf(Looper.getMainLooper()).runOneTask();
+        assertTrue("Confirmation did not start the import",(Boolean)get(activity,"busy"));awaitWork();
         String saved=activity.getSharedPreferences("yadisk_private",Context.MODE_PRIVATE).getString("config_json","");
         assertEquals("1.1.5",AppConfig.parse(saved).version);assertEquals("/Мои/Даты.txt",AppConfig.parse(saved).registryPath);
         assertEquals("preserved-token",MainActivity.token(activity));
