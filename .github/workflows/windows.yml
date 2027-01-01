@@ -1,0 +1,45 @@
+name: Windows build and tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: 'Я.Диск uploader'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build from a different directory and verify packaged GUI
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\compile.bat" --no-pause
+      - name: Test source launcher
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --self-test "%RUNNER_TEMP%\source-self-test.json"
+      - name: Run Python tests
+        shell: cmd
+        working-directory: 'Я.Диск uploader'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: '1'
+        run: .venv\Scripts\python.exe -m unittest discover -s tests -v
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-build
+          path: |
+            Я.Диск uploader/dist/
+            Я.Диск uploader/compile_windows.log
+          if-no-files-found: error

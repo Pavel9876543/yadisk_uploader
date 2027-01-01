@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
@@ -123,6 +124,9 @@ class MemoryServer:
         self.fail_names = set()
         self.on_read = None
         self.barrier = None
+        self.sizes = {}
+        self.moves = []
+        self.events = []
 
     def factory(self):
         disk = FakeDisk(self)
@@ -151,10 +155,11 @@ class FakeDisk:
 
     def upload(self, stream, path, **kwargs):
         server = self.server
-        assert kwargs["overwrite"] is False
+        assert kwargs["overwrite"] is Path(path).name.startswith("__yadisk_video_")
         assert kwargs["n_retries"] == 2
         with server.lock:
             server.concurrent += 1
+            server.events.append(("start", path, server.concurrent))
             server.max_concurrent = max(server.max_concurrent, server.concurrent)
         try:
             if server.barrier:
@@ -168,10 +173,28 @@ class FakeDisk:
                 data.extend(chunk)
             with server.lock:
                 server.uploaded[path] = bytes(data)
+                server.sizes[path] = len(data)
                 server.existing.add(path)
         finally:
             with server.lock:
                 server.concurrent -= 1
+                server.events.append(("finish", path, server.concurrent))
+
+    def get_meta(self, path, **kwargs):
+        return SimpleNamespace(type="file", size=self.server.sizes[path])
+
+    def move(self, source, target, **kwargs):
+        assert kwargs["overwrite"] is False
+        assert kwargs["wait"] is True
+        server = self.server
+        if target in server.existing:
+            raise FileExistsError(target)
+        server.uploaded[target] = server.uploaded.pop(source)
+        server.sizes[target] = server.sizes.pop(source)
+        server.existing.remove(source)
+        server.existing.add(target)
+        server.moves.append((source, target))
+        server.events.append(("rename", target, server.concurrent))
 
 
 class UploadTest(unittest.TestCase):
@@ -253,6 +276,10 @@ class UploadTest(unittest.TestCase):
                 self.assertEqual(stream.tell(), size)
                 stream.seek(0)
                 self.assertEqual(len(stream.read(1024)), 1024)
+                stream.seek(0, os.SEEK_END)
+                disk.server.uploaded[path] = b""
+                disk.server.sizes[path] = size
+                disk.server.existing.add(path)
 
             with patch.object(FakeDisk, "upload", fake_large_upload):
                 with YadiskClient(disk_factory=server.factory) as client:

@@ -1,6 +1,11 @@
 name: Android test Release
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/android-release.yml'
+      - 'android/**'
+      - 'app/config/config.json'
   push:
     branches: [main]
     paths:
@@ -12,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-test-release
+  group: android-test-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -79,8 +84,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apks=(dist/android/*.apk)
-          versions=(dist/android/*_android_version.txt)
+          apks=("Сборка Android/"*.apk)
+          versions=("Сборка Android/"*_android_version.txt)
           test "${#apks[@]}" -eq 1
           test "${#versions[@]}" -eq 1
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "${apks[0]}"
@@ -91,11 +96,12 @@ jobs:
         with:
           name: android-test-release
           path: |
-            dist/android/*.apk
-            dist/android/*_android_version.txt
+            Сборка Android/*.apk
+            Сборка Android/*_android_version.txt
           if-no-files-found: error
 
   publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -104,7 +110,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: android-test-release
-          path: dist/android
+          path: Сборка Android
       - name: Create GitHub prerelease and upload APK via GitHub API
         shell: bash
         env:
@@ -112,8 +118,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apks=(dist/android/*.apk)
-          versions=(dist/android/*_android_version.txt)
+          apks=("Сборка Android/"*.apk)
+          versions=("Сборка Android/"*_android_version.txt)
           test "${#apks[@]}" -eq 1
           test "${#versions[@]}" -eq 1
           version="$(head -n 1 "${versions[0]}")"

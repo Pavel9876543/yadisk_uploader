@@ -10,12 +10,29 @@ from utils.logger import LOG_PATH, logger
 def main():
     app = QApplication(sys.argv)
     window = MainWindow()
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        import json
+        from pathlib import Path
+        try:
+            if window.config_error or not window.app_info:
+                raise RuntimeError(window.config_error or "Missing app config")
+            window.show()
+            app.processEvents()
+            Path(sys.argv[2]).write_text(json.dumps({"name": window.app_info.name,
+                                                    "version": window.app_info.version}), encoding="utf-8")
+        finally:
+            window.upload_worker.stop()
+            window.upload_thread.quit()
+            if not window.upload_thread.wait(5000):
+                raise RuntimeError("Self-test upload thread did not stop")
+            window.close()
+        return
     window.show()
     sys.exit(app.exec_())
 
 
 def excepthook(exc_type, exc_value, exc_tb):
-    if issubclass(exc_type, KeyboardInterrupt):
+    if issubclass(exc_type, KeyboardInterrupt) or "--self-test" in sys.argv:
         sys.__excepthook__(exc_type, exc_value, exc_tb)
         return
 

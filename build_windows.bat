@@ -7,24 +7,9 @@ set "DIST_DIR=dist"
 set "APP_DIST_DIR=%DIST_DIR%\%APP_NAME%"
 set "INSTALLER_BAT=install_yadisk_uploader.bat"
 set "README_CHAR_CODES=1063,1048,1058,1040,1058,1068"
-set "PYTHON_CMD=python"
-
-if exist ".venv\Scripts\python.exe" set "PYTHON_CMD=.venv\Scripts\python.exe"
-
-echo Building %APP_NAME%...
-%PYTHON_CMD% -m PyInstaller ^
-  --noconfirm ^
-  --clean ^
-  --windowed ^
-  --name "%APP_NAME%" ^
-  --contents-directory _internal ^
-  --collect-submodules=yadisk ^
-  --hidden-import=numpy ^
-  --hidden-import=pygame ^
-  --hidden-import=matplotlib ^
-  --add-data "app/config/config.json;config" ^
-  --add-data "app/updater/install_update.ps1;updater" ^
-  app/main.py
+cd /d "%~dp0"
+rem Share dependency installation, Qt collection and packaged GUI verification.
+call "%~dp0compile.bat" --no-pause
 if errorlevel 1 exit /b 1
 
 if not exist "%APP_DIST_DIR%\%EXE_NAME%" (

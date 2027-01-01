@@ -276,13 +276,16 @@ class DiskClient implements DateRegistry.Store {
         });
     }
     boolean uploadVideo(String path,long size,Input input,Progress progress)throws Exception{
+        return uploadVideoTarget(MediaSelection.uploadName(path),size,input,progress);
+    }
+    private boolean uploadVideoTarget(String path,long size,Input input,Progress progress)throws Exception{
         cancel.check();
         Meta old=meta(path);
         if(old!=null){
             if("file".equals(old.type))return false;
             throw new IOException("Путь занят папкой: "+path);
         }
-        // A distinct extensionless name also separates clip.mp4 from clip.mov and existing clip files.
+        // A distinct extensionless name cannot overwrite an existing extensionless original.
         String temporary=path.substring(0,path.lastIndexOf('/')+1)+"__yadisk_video_"+UUID.randomUUID();
         if(meta(temporary)!=null)throw new IOException("Временный путь уже занят: "+temporary);
         try{

@@ -11,7 +11,7 @@ import java.util.Map;
 import static org.junit.Assert.*;
 
 public class VideoUploadTest {
-    static final String TARGET="/Видео/Вложенная папка/Запись.MP4";
+    static final String TARGET="/Видео/Вложенная папка/Запись.mp4";
     static final byte[] DATA={1,2,3,4};
     static class MemoryDisk extends DiskClient {
         final Map<String,Meta> files=new HashMap<>();
@@ -44,6 +44,15 @@ public class VideoUploadTest {
     }
     boolean upload(MemoryDisk disk,long size)throws Exception{
         return disk.uploadVideo(TARGET,size,()->new ByteArrayInputStream(DATA),(done,total)->{});
+    }
+    @Test public void allVideoExtensionsBecomeLowercaseMp4AfterUpload()throws Exception{
+        for(String extension:List.of("MOV","mkv","avi","MP4","flv","mxf","m2v")){
+            MemoryDisk disk=new MemoryDisk();
+            String source=TARGET.substring(0,TARGET.lastIndexOf('.'))+"."+extension;
+            assertTrue(disk.uploadVideo(source,DATA.length,()->new ByteArrayInputStream(DATA),(done,total)->{}));
+            assertEquals(DATA.length,disk.files.get(TARGET).size);
+            assertFalse(disk.files.containsKey(disk.temporary));
+        }
     }
     @Test public void renameHappensOnlyAfterVerifiedExtensionlessUpload()throws Exception{
         MemoryDisk disk=new MemoryDisk();assertTrue(upload(disk,DATA.length));
