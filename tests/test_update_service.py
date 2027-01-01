@@ -32,6 +32,12 @@ def make_archive(path, version="1.0.1", *, wrapper=False, extras=(), include_hel
             zipped.writestr(prefix + "_internal/updater/install_update.ps1", "test helper")
         zipped.writestr(prefix + "_internal/library.dll", b"dependency")
         for extra, value in extras:
+            if isinstance(extra, str) and "\\" in extra:
+                # Windows normalizes string names in writestr before writing them.
+                # Preserve the hostile bytes so this tests rejection on every OS.
+                info = zipfile.ZipInfo(extra)
+                info.filename = extra
+                extra = info
             zipped.writestr(extra, value)
 
 
