@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yadisk
 
@@ -30,6 +30,11 @@ class UpdateError(RuntimeError):
 
 class UpdateCancelled(UpdateError):
     pass
+
+
+class UpdateNotFound(UpdateError):
+    def __init__(self):
+        super().__init__("Приложение не найдено")
 
 
 @dataclass(frozen=True)
@@ -118,7 +123,8 @@ def extract_archive(archive: Path, stage: Path, app: AppInfo, release: Release,
         roots = {parts[0].casefold() for _, parts in entries}
         # Support both contents of dist/<name> and a single enclosing <name> directory.
         strip_root = roots == {app.name.casefold()} and any(len(parts) > 1 for _, parts in entries)
-        allowed_optional = {"читать.txt", "install_yadisk_uploader.bat", f"{app.name.casefold()}_version.txt"}
+        allowed_optional = {"читать.txt", "install_yadisk_uploader.bat", f"{app.name.casefold()}_version.txt",
+                            PurePosixPath(app.windows_version_file).name.casefold()}
         files = {}
         directories = {}
         seen = set()
@@ -205,16 +211,25 @@ class UpdateService:
         return f"{self.app.update_path.rstrip('/')}/{filename}"
 
     def check(self) -> Release:
-        with self.disk_factory() as disk, DownloadBuffer() as buffer:
-            path = self.remote(f"{self.app.name}_version.txt")
-            size = disk.get_meta(path, fields=["size"]).size
-            if size is None or size > MAX_VERSION_BYTES:
-                raise UpdateError("Некорректный размер файла версии.")
-            disk.download(path, buffer, timeout=(10, 30))
-            if buffer.tell() != size:
-                raise UpdateError("Размер файла версии не совпадает с размером на диске.")
-            buffer.truncate(buffer.tell())
-            return parse_release(buffer.getvalue())
+        try:
+            with self.disk_factory() as disk, DownloadBuffer() as buffer:
+                archive = disk.get_meta(self.app.windows_archive, fields=["type", "size"])
+                if archive.type != "file":
+                    raise UpdateNotFound()
+                path = self.app.windows_version_file
+                meta = disk.get_meta(path, fields=["type", "size"])
+                if meta.type != "file":
+                    raise UpdateNotFound()
+                size = meta.size
+                if size is None or size > MAX_VERSION_BYTES:
+                    raise UpdateError("Некорректный размер файла версии.")
+                disk.download(path, buffer, timeout=(10, 30))
+                if buffer.tell() != size:
+                    raise UpdateError("Размер файла версии не совпадает с размером на диске.")
+                buffer.truncate(buffer.tell())
+                return parse_release(buffer.getvalue())
+        except yadisk.exceptions.PathNotFoundError as exc:
+            raise UpdateNotFound() from exc
 
     def prepare(self, release: Release, progress=lambda *args: None,
                 should_cancel=lambda: False) -> PreparedUpdate:
@@ -228,8 +243,11 @@ class UpdateService:
         try:
             check_cancel()
             with self.disk_factory() as disk:
-                path = self.remote(f"{self.app.name}.zip")
-                total = disk.get_meta(path, fields=["size"]).size
+                path = self.app.windows_archive
+                meta = disk.get_meta(path, fields=["type", "size"])
+                if meta.type != "file":
+                    raise UpdateNotFound()
+                total = meta.size
                 if not isinstance(total, int) or total <= 0:
                     raise UpdateError("Архив обновления пуст или не найден.")
                 if total > shutil.disk_usage(work).free:
@@ -253,9 +271,23 @@ class UpdateService:
                 if digest.hexdigest() != release.sha256:
                     raise UpdateError("Контрольная сумма архива не совпадает. Обновление отменено.")
             extract_archive(archive, stage, self.app, release, progress, check_cancel)
+            # Keep manually configured update locations across replacement of the bundle.
+            config_path = stage / "_internal/config/config.json"
+            config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            config["app"]["update_path"] = self.app.update_path
+            for key in ("windows_archive_path", "windows_version_path", "android_apk_path", "android_version_path"):
+                value = getattr(self.app, key)
+                if value is None:
+                    config["app"].pop(key, None)
+                else:
+                    config["app"][key] = value
+            config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             archive.unlink()
             check_cancel()
             return PreparedUpdate(work, stage, release)
+        except yadisk.exceptions.PathNotFoundError as exc:
+            shutil.rmtree(work, ignore_errors=True)
+            raise UpdateNotFound() from exc
         except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
             shutil.rmtree(work, ignore_errors=True)
             raise UpdateError("Архив повреждён или имеет неподдерживаемый формат.") from exc

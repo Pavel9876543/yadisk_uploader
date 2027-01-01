@@ -6,10 +6,11 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Callable
+from uuid import uuid4
 
 import yadisk
 
-from core.file_selection import NoMatchingFiles, UploadCancelled, select_files
+from core.file_selection import NoMatchingFiles, UploadCancelled, select_files, is_video, upload_name
 from core.upload_task import UploadResult
 from services.env_service import EnvService
 from utils.error_translator import translate_exception
@@ -17,6 +18,10 @@ from utils.logger import logger
 
 
 MAX_PARALLEL_UPLOADS = 4
+
+
+class VideoUploadError(RuntimeError):
+    pass
 
 
 class ProgressFile(io.BufferedReader):
@@ -85,6 +90,44 @@ class YadiskClient:
                 known.add(current)
         return path
 
+    @staticmethod
+    def _upload_video(disk, file, target, progress, check_cancel, size):
+        temporary = str(PurePosixPath(target).parent / ("__yadisk_video_" + uuid4().hex))
+
+        def verify(path):
+            check_cancel()
+            meta = disk.get_meta(path, fields=["type", "size"])
+            if meta.type != "file" or meta.size != size:
+                raise RuntimeError(f"Не удалось подтвердить размер видео: {path}")
+
+        try:
+            if disk.exists(temporary):
+                raise RuntimeError("Временный путь уже занят")
+            with ProgressFile(file, progress, check_cancel) as stream:
+                disk.upload(stream, temporary, overwrite=True, timeout=(15, 180),
+                            n_retries=2, retry_interval=2, spoof_user_agent=False)
+                if stream.tell() != size:
+                    raise RuntimeError("Исходный файл прочитан не полностью или его размер изменился")
+            verify(temporary)
+            check_cancel()
+            try:
+                disk.move(temporary, target, overwrite=False, wait=True, n_retries=0,
+                          timeout=(15, 60), poll_timeout=180)
+            except Exception:
+                # A lost response must not trigger another upload or overwrite a competing file.
+                check_cancel()
+                if disk.exists(temporary):
+                    raise
+                verify(target)
+            verify(target)
+            return True
+        except UploadCancelled:
+            raise
+        except Exception as exc:
+            raise VideoUploadError(
+                f"Видео не завершено. Временный файл без расширения: {temporary}. {exc}"
+            ) from exc
+
     def upload_folder(self, local_folder: Path, yadisk_folder: str, on_progress=None,
                       on_skip=None, should_cancel: Callable[[], bool] | None = None,
                       *, extensions: tuple[str, ...] | None = None,
@@ -105,8 +148,16 @@ class YadiskClient:
         def relative(file):
             return file.name if flat else file.relative_to(local_folder).as_posix()
 
-        targets = {file: f"{yadisk_folder.rstrip('/')}/{relative(file)}"
+        targets = {file: f"{yadisk_folder.rstrip('/')}/{upload_name(Path(relative(file)))}"
                    for file in files}
+        seen = {}
+        for file, target in targets.items():
+            if not is_video(file):
+                continue
+            key = target.casefold()
+            if key in seen:
+                raise ValueError(f"Файлы {seen[key].name} и {file.name} получат одинаковое имя на Диске: {target}")
+            seen[key] = file
         # Create each parent once before workers start; avoid concurrent mkdir races.
         for parent in sorted({str(PurePosixPath(target).parent) for target in targets.values()}):
             self.ensure_path(parent, known, check_cancel)
@@ -144,6 +195,9 @@ class YadiskClient:
             if disk.exists(target):
                 return False
             check_cancel()
+            if is_video(file):
+                return self._upload_video(disk, file, target, lambda count: report(file, count),
+                                          check_cancel, sizes[file])
             with ProgressFile(file, lambda count: report(file, count), check_cancel) as stream:
                 try:
                     # Seekable stream allows SDK retries; timeout is per network operation,
@@ -157,24 +211,27 @@ class YadiskClient:
             return True
 
         executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="disk-upload")
-        remaining = iter(files)
         pending = {}
-
-        def schedule():
-            if should_cancel and should_cancel():
-                return
-            file = next(remaining, None)
-            if file is not None:
-                pending[executor.submit(transfer, file)] = file
+        submitted = 0
+        video_running = False
 
         try:
-            for _ in range(max_workers):
-                schedule()
-            while pending:
+            while pending or submitted < len(files):
                 check_cancel()
+                while submitted < len(files) and len(pending) < max_workers and not video_running:
+                    file = files[submitted]
+                    video = is_video(file)
+                    # A video owns the queue through upload, size verification and rename.
+                    if video and pending:
+                        break
+                    pending[executor.submit(transfer, file)] = file
+                    submitted += 1
+                    video_running = video
                 done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
                 for future in done:
                     file = pending.pop(future)
+                    if is_video(file):
+                        video_running = False
                     try:
                         if future.result():
                             uploaded += 1
@@ -185,12 +242,11 @@ class YadiskClient:
                     except UploadCancelled:
                         raise
                     except Exception as exc:
-                        detail = translate_exception(exc)
+                        detail = str(exc) if isinstance(exc, VideoUploadError) else translate_exception(exc)
                         failed.append((relative(file), detail))
                         # Do not stop other independent files because one file failed.
                         logger.warning("Ошибка загрузки %s: %s", file.name, detail)
                     report(file, sizes[file], complete=True)
-                    schedule()
             check_cancel()
         finally:
             # Await running transfers before reporting completion / allowing another folder.

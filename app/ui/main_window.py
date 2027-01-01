@@ -355,6 +355,7 @@ class MainWindow(QWidget):
         self.version_label = QLabel(f"Установленная версия: {self.app_info.version}" if self.app_info
                                     else "Версия не задана в config.json.")
         content.addWidget(self.version_label)
+        content.addWidget(self._hint(f"Пути обновления меняются в JSON: {self.config_service.config_path}. Поля app.windows_archive_path и app.windows_version_path."))
         self.update_status = self._hint("Проверить наличие новой версии на Яндекс.Диске.")
         content.addWidget(self.update_status)
         self.update_progress = QProgressBar()
@@ -575,10 +576,18 @@ class MainWindow(QWidget):
         if not token:
             self.update_status.setText("Сначала введите и сохраните токен Яндекс.Диска.")
             return
+        try:
+            app_info = self.config_service.load().app
+            if app_info is None:
+                raise ConfigError("В JSON не задан раздел app.")
+        except ConfigError as exc:
+            self.update_status.setText(str(exc))
+            QMessageBox.warning(self, "Обновление", str(exc))
+            return
         self.update_progress.show()
         self.update_progress.setRange(0, 0)
         self.update_status.setText("Проверка версии на Яндекс.Диске…")
-        self._start_update_thread(UpdateService(self.app_info, token))
+        self._start_update_thread(UpdateService(app_info, token))
 
     def _start_update_thread(self, service, release=None):
         self._set_update_busy(True)

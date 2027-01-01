@@ -1,29 +1,23 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-
-if not exist ".venv\Scripts\python.exe" (
-    where py >nul 2>nul
-    if not errorlevel 1 (
-        py -3 -m venv .venv
-    ) else (
-        python -m venv .venv
-    )
-    if errorlevel 1 (
-        echo Failed to create the Python environment. Install Python 3.10 or newer.
-        exit /b 1
-    )
-)
-
-set "PYTHON_CMD=.venv\Scripts\python.exe"
-echo Installing required libraries and PyInstaller...
-"%PYTHON_CMD%" -m pip install -r requirements.txt "pyinstaller>=6.10,<7"
-if errorlevel 1 exit /b 1
-
-echo Compiling Windows application...
-"%PYTHON_CMD%" compile_windows.py
-if errorlevel 1 exit /b 1
-
+set "PYTHONUTF8=1"
+set "BUILD_LOG=%~dp0compile_windows.log"
+echo Preparing Python and compiling Windows application. Please wait...
+echo Build log: "%BUILD_LOG%"
+call "%~dp0setup_python.bat" build >"%BUILD_LOG%" 2>&1
+if errorlevel 1 goto failed
+"%PYTHON_CMD%" "%~dp0compile_windows.py" >>"%BUILD_LOG%" 2>&1
+if errorlevel 1 goto failed
+type "%BUILD_LOG%"
 echo.
-echo Build completed. Create the ZIP archive manually as described in README.md.
+echo Build completed. The application path is printed above.
+echo Keep the complete _internal folder beside the EXE.
+if /i not "%~1"=="--no-pause" pause
 exit /b 0
+:failed
+type "%BUILD_LOG%"
+echo.
+echo Build failed. See "%BUILD_LOG%" for details.
+if /i not "%~1"=="--no-pause" pause
+exit /b 1

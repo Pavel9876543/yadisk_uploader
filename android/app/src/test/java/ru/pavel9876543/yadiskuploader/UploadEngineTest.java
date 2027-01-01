@@ -54,6 +54,11 @@ public class UploadEngineTest {
         assertTrue(disk.events.indexOf("finish:/Media/two.mov")<disk.events.indexOf("start:/Media/after.jpg"));
         assertEquals(0,disk.active.get());
     }
+    @Test public void normalizedVideoCollisionFailsBeforeAnyUpload()throws Exception{
+        RecordingDisk disk=new RecordingDisk();
+        IOException error=assertThrows(IOException.class,()->run(disk,"clip.mov","CLIP.mkv"));
+        assertTrue(error.getMessage().contains("одинаковое имя"));assertTrue(disk.events.isEmpty());
+    }
     @Test public void errorsAndSkipsDoNotPreventFollowingVideos()throws Exception{
         RecordingDisk disk=new RecordingDisk();UploadEngine.Result result=run(disk,"error.mp4","skip.mov","ok.mp4");
         assertEquals(1,result.uploaded);assertEquals(1,result.skipped);assertEquals(1,result.errors.size());

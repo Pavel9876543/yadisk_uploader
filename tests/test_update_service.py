@@ -5,6 +5,8 @@ import stat
 import sys
 import unittest
 import zipfile
+import yadisk
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from services.config_service import AppInfo, CONFIG_PATH, ConfigError, parse_app_info
 from services.update_service import (
     Release, UpdateCancelled, UpdateError, UpdateService, extract_archive, parse_release,
+    UpdateNotFound,
 )
 
 APP = AppInfo("YadiskUploader", "1.0.0", "/Programs/YadiskUploader")
@@ -32,6 +35,12 @@ def make_archive(path, version="1.0.1", *, wrapper=False, extras=(), include_hel
             zipped.writestr(prefix + "_internal/updater/install_update.ps1", "test helper")
         zipped.writestr(prefix + "_internal/library.dll", b"dependency")
         for extra, value in extras:
+            if isinstance(extra, str) and "\\" in extra:
+                # Windows normalizes string names in writestr before writing them.
+                # Preserve the hostile bytes so this tests rejection on every OS.
+                info = zipfile.ZipInfo(extra)
+                info.filename = extra
+                extra = info
             zipped.writestr(extra, value)
 
 
@@ -48,7 +57,9 @@ class MemoryDisk:
         self.closed = True
 
     def get_meta(self, path, **kwargs):
-        return SimpleNamespace(size=len(self.resources[path]))
+        if path not in self.resources:
+            raise yadisk.exceptions.PathNotFoundError("missing")
+        return SimpleNamespace(size=len(self.resources[path]), type="file")
 
     def download(self, path, target, **kwargs):
         self.downloaded.append(path)
@@ -77,14 +88,70 @@ class VersionTest(unittest.TestCase):
 
     def test_check_reads_version_only(self):
         remote = "/Programs/YadiskUploader/YadiskUploader_version.txt"
-        disk = MemoryDisk({remote: b"1.0.0"})
+        disk = MemoryDisk({remote: b"1.0.0", "/Programs/YadiskUploader/YadiskUploader.zip": b"zip"})
         service = UpdateService(APP, "token", disk_factory=lambda: disk)
         self.assertEqual(service.check().version, APP.version)
         self.assertEqual(disk.downloaded, [remote])
         self.assertTrue(disk.closed)
 
+    def test_explicit_json_paths_can_be_edited_and_reloaded(self):
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        raw["app"].update(windows_archive_path="/Другой каталог/Обновление.zip",
+                          windows_version_path="/Версии/Windows.txt",
+                          android_apk_path="/Телефон/Приложение.apk",
+                          android_version_path="/Версии/Android.txt")
+        app = parse_app_info(raw["app"])
+        self.assertEqual(app.windows_archive, "/Другой каталог/Обновление.zip")
+        self.assertEqual(app.android_apk, "/Телефон/Приложение.apk")
+        disk = MemoryDisk({app.windows_archive: b"zip", app.windows_version_file: b"9.0.0"})
+        self.assertEqual(UpdateService(app, "token", disk_factory=lambda: disk).check().version, "9.0.0")
+        self.assertEqual(disk.downloaded, ["/Версии/Windows.txt"])
+        for field in ("windows_archive_path", "windows_version_path", "android_apk_path", "android_version_path"):
+            for value in ("relative.txt", "/../wrong.txt", "/folder/", "/bad\nname.txt"):
+                with self.subTest(field=field, value=value), self.assertRaises(ConfigError):
+                    parse_app_info({**raw["app"], field: value})
+
+    def test_missing_archive_or_version_has_requested_error(self):
+        for resources in ({}, {APP.windows_archive: b"zip"}, {APP.windows_version_file: b"1.0.1"}):
+            disk = MemoryDisk(resources)
+            with self.subTest(resources=list(resources)), self.assertRaisesRegex(UpdateNotFound, "^Приложение не найдено$"):
+                UpdateService(APP, "token", disk_factory=lambda: disk).check()
+
+    def test_permission_error_is_not_reported_as_missing(self):
+        disk = MemoryDisk({})
+        with patch.object(disk, "get_meta", side_effect=yadisk.exceptions.ForbiddenError("Forbidden")):
+            with self.assertRaises(yadisk.exceptions.ForbiddenError):
+                UpdateService(APP, "token", disk_factory=lambda: disk).check()
+
 
 class ArchiveTest(unittest.TestCase):
+    def test_custom_archive_download_preserves_manually_configured_paths(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "release.zip"
+            make_archive(archive)
+            app = replace(APP, windows_archive_path="/Другая папка/Новая сборка.zip",
+                          windows_version_path="/Другая папка/версия.txt")
+            disk = MemoryDisk({app.windows_archive: archive.read_bytes()})
+            work = root / "work"
+            work.mkdir()
+            with patch("services.update_service.tempfile.mkdtemp", return_value=str(work)):
+                prepared = UpdateService(app, "token", disk_factory=lambda: disk).prepare(Release("1.0.1"))
+            installed = json.loads((prepared.stage_dir / "_internal/config/config.json").read_text(encoding="utf-8"))
+            self.assertEqual(installed["app"]["windows_archive_path"], app.windows_archive)
+            self.assertEqual(installed["app"]["windows_version_path"], app.windows_version_file)
+            self.assertEqual(installed["app"]["version"], "1.0.1")
+            self.assertEqual(disk.downloaded, [app.windows_archive])
+
+    def test_missing_archive_cleans_up_without_installing(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            with patch("services.update_service.tempfile.mkdtemp", return_value=str(work)):
+                with self.assertRaisesRegex(UpdateNotFound, "^Приложение не найдено$"):
+                    UpdateService(APP, "token", disk_factory=lambda: MemoryDisk({})).prepare(Release("1.0.1"))
+            self.assertFalse(work.exists())
+
     def test_extract_flat_and_single_wrapped_build(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

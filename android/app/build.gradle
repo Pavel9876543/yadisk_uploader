@@ -67,14 +67,15 @@ tasks.named('preBuild').configure { dependsOn syncConfig }
             }
             def apk = layout.buildDirectory.file("outputs/apk/${variant.toLowerCase()}/app-${variant.toLowerCase()}.apk").get().asFile
             if (!apk.isFile()) throw new GradleException("APK not found: $apk")
-            def output = rootProject.file('../dist/android')
+            def output = rootProject.file('../Сборка Android')
             output.mkdirs()
             copy {
                 from apk
                 into output
-                rename { "${programName}_android.apk" }
+                rename { (sharedConfig.app.android_apk_path ?: "${programName}_android.apk").tokenize('/').last() }
             }
-            new File(output, "${programName}_android_version.txt").setText(programVersion + '\n', 'UTF-8')
+            new File(output, (sharedConfig.app.android_version_path ?: "${programName}_android_version.txt").tokenize('/').last()).setText(programVersion + '\n', 'UTF-8')
+            println "APK folder: ${output}"
         }
     }
 }

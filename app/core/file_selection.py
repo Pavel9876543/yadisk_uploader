@@ -5,6 +5,20 @@ from pathlib import Path
 from typing import Callable
 
 
+VIDEO_EXTENSIONS = frozenset((
+    ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".mts", ".m2ts", ".wmv", ".webm",
+    ".mpeg", ".mpg", ".3gp", ".mxf", ".ts", ".3g2", ".vob", ".ogv", ".flv", ".m2v",
+))
+
+
+def is_video(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def upload_name(path: Path) -> str:
+    return path.with_suffix(".mp4").as_posix() if is_video(path) else path.as_posix()
+
+
 class UploadCancelled(RuntimeError):
     """The user stopped the current upload."""
 

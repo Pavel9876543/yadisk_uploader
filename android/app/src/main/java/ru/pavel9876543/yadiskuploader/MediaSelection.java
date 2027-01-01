@@ -26,6 +26,7 @@ final class MediaSelection {
             ".mp4",".mov",".mkv",".avi",".m4v",".mts",".m2ts",".wmv",".webm",
             ".mpeg",".mpg",".3gp",".mxf",".ts",".3g2",".vob",".ogv",".flv",".m2v"));
     static boolean isVideo(String name){return accepts(name,VIDEO_EXTENSIONS);}
+    static String uploadName(String name){return isVideo(name)?name.substring(0,name.lastIndexOf('.'))+".mp4":name;}
     static boolean accepts(String name,Set<String> ext){
         int i=name.lastIndexOf('.');
         return i>0&&ext.contains(name.substring(i).toLowerCase(Locale.ROOT));

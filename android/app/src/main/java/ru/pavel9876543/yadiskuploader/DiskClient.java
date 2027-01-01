@@ -276,13 +276,16 @@ class DiskClient implements DateRegistry.Store {
         });
     }
     boolean uploadVideo(String path,long size,Input input,Progress progress)throws Exception{
+        return uploadVideoTarget(MediaSelection.uploadName(path),size,input,progress);
+    }
+    private boolean uploadVideoTarget(String path,long size,Input input,Progress progress)throws Exception{
         cancel.check();
         Meta old=meta(path);
         if(old!=null){
             if("file".equals(old.type))return false;
             throw new IOException("Путь занят папкой: "+path);
         }
-        // A distinct extensionless name also separates clip.mp4 from clip.mov and existing clip files.
+        // A distinct extensionless name cannot overwrite an existing extensionless original.
         String temporary=path.substring(0,path.lastIndexOf('/')+1)+"__yadisk_video_"+UUID.randomUUID();
         if(meta(temporary)!=null)throw new IOException("Временный путь уже занят: "+temporary);
         try{
@@ -346,8 +349,10 @@ class DiskClient implements DateRegistry.Store {
             }
         });
     }
+    static final class MissingFile extends IOException{MissingFile(String path){super(path);}}
     void downloadTo(String path,File file,Progress progress)throws Exception{
-        Meta m=meta(path);if(m==null||m.size<=0||!"file".equals(m.type))throw new IOException("Файл обновления не найден");
+        Meta m=meta(path);if(m==null||!"file".equals(m.type))throw new MissingFile(path);
+        if(m.size<=0)throw new IOException("Файл обновления пуст");
         if(file.getParentFile().getUsableSpace()<m.size)throw new IOException("Недостаточно места для скачивания");
         retry(()->{try(FileOutputStream out=new FileOutputStream(file)){download(path,out,m.size,progress);}return null;});
     }

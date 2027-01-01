@@ -44,6 +44,13 @@ final class UploadEngine {
     }
     static Result upload(ContentResolver resolver,DiskClient disk,String remote,List<MediaSelection.Item> items,Progress progress)throws Exception{
         Tracker tracker=new Tracker(items,progress);
+        Set<String> targets=new HashSet<>();
+        for(MediaSelection.Item item:items){
+            if(!MediaSelection.isVideo(item.relative))continue;
+            String target=MediaSelection.uploadName(item.relative);
+            if(!targets.add(target.toLowerCase(java.util.Locale.ROOT)))
+                throw new java.io.IOException("Файлы получат одинаковое имя на Диске: "+target);
+        }
         Set<String> created=new HashSet<>();
         for(MediaSelection.Item item:items){
             disk.cancel.check();

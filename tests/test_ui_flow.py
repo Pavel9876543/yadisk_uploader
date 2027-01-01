@@ -13,12 +13,14 @@ from PyQt5.QtWidgets import QApplication, QInputDialog, QFileDialog, QMessageBox
 from core.upload_task import UploadTask
 from services.config_service import ConfigService, CONFIG_PATH
 from ui.main_window import MainWindow
+from ui.qt_runtime import configure_qt_plugins
 from services.update_service import Release, PreparedUpdate
 
 
 class MainWindowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        configure_qt_plugins()
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
@@ -101,6 +103,15 @@ class MainWindowTest(unittest.TestCase):
         self.window._update_thread = worker
         self.window._update_finished()
         return worker
+
+    def test_update_reloads_manually_edited_json_paths(self):
+        from dataclasses import replace
+        config = replace(self.window.config, app=replace(self.window.app_info,
+                         windows_version_path="/Вручную/версия.txt"))
+        with patch.object(self.service, "load", return_value=config):
+            with patch.object(self.window, "_start_update_thread") as start:
+                self.window._check_update()
+        self.assertEqual(start.call_args.args[0].app.windows_version_file, "/Вручную/версия.txt")
 
     def test_update_same_version_does_not_download(self):
         with patch.object(QMessageBox, "information") as message:

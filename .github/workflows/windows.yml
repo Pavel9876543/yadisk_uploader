@@ -1,0 +1,82 @@
+name: Windows build and tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: 'Я.Диск uploader'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build from a different directory and verify packaged GUI
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\compile.bat" --no-pause
+      - name: Test source launcher
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --self-test "%RUNNER_TEMP%\source-self-test.json"
+      - name: Run Python tests
+        timeout-minutes: 3
+        shell: cmd
+        working-directory: 'Я.Диск uploader'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: '1'
+        run: >-
+          .venv\Scripts\python.exe -c "import faulthandler,sys,unittest;
+          faulthandler.dump_traceback_later(60, exit=True);
+          suite=unittest.defaultTestLoader.discover('tests');
+          sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-build
+          path: |
+            Я.Диск uploader/dist/
+            Я.Диск uploader/compile_windows.log
+          if-no-files-found: error
+
+  android-bat:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: yadisk-source
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+          log-accepted-android-sdk-licenses: false
+      - name: Install Android SDK
+        shell: pwsh
+        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Build APK through Windows BAT from another directory
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        run: call "%GITHUB_WORKSPACE%\yadisk-source\compile_android.bat" --no-pause
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-windows-bat
+          path: |
+            yadisk-source/Сборка Android/
+            yadisk-source/compile_android.log
+          if-no-files-found: error
