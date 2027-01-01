@@ -179,3 +179,11 @@ class SelectionAndImportUiTest(unittest.TestCase):
             self.window._start_suffix_task("save", self.window.registry_date, "Приписка")
             self.assertIn("Сохранение приписки", self.window.operation_label.text())
             self.window._suffix_finished(); self.assertTrue(self.window.operation_panel.isHidden())
+
+    def test_remote_settings_error_is_reported_as_settings_and_not_imported(self):
+        with patch("ui.main_window.SuffixThread") as factory, patch("ui.main_window.QMessageBox.warning") as warning:
+            factory.return_value.action = "settings"; factory.return_value.value = None; factory.return_value.error = "Файл настроек не найден"
+            self.window._download_settings()
+            self.window._suffix_finished()
+            self.assertEqual(warning.call_args.args[1], "Настройки")
+            self.assertIn("не найден", self.window.configuration_editor.status.text())

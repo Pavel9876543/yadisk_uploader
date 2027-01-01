@@ -660,6 +660,8 @@ class MainWindow(QWidget):
                                  "unlock": "Снятие зависшей блокировки…", "settings": "Скачивание JSON настроек…"}.get(action, "Работа с приписками…"))
         if for_upload:
             self.current_state_label.setText("Проверка приписки на Яндекс.Диске…")
+        elif action == "settings":
+            self.configuration_editor.status.setText("Скачивание JSON настроек…")
         else:
             self.registry_status.setText("Обращение к Яндекс.Диску…")
         self._suffix_thread.start()
@@ -676,13 +678,17 @@ class MainWindow(QWidget):
         value, error = worker.value, worker.error
         worker.deleteLater()
         if error:
-            if self._suffix_for_upload:
+            if worker.action == "settings":
+                self.configuration_editor.status.setText(error)
+            elif self._suffix_for_upload:
                 self.current_state_label.setText("Не удалось проверить приписку")
                 self.current_detail_label.setText("Загрузка отменена, чтобы не отправить файлы в неверную папку.")
             else:
                 self.registry_status.setText(error)
-            QMessageBox.warning(self, "Приписки", error)
+            QMessageBox.warning(self, "Настройки" if worker.action == "settings" else "Приписки", error)
             return
+        if worker.action == "settings":
+            self.configuration_editor.status.setText("JSON настроек скачан и проверен.")
         if callback is not None:
             callback(value)
 

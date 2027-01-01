@@ -49,7 +49,9 @@ public class SelectionProgressTest {
     void choose(String path){activity.onActivityResult(11,Activity.RESULT_OK,new Intent().setData(Uri.parse(path)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));}
     void awaitWork()throws Exception{
         ((ExecutorService)get(activity,"executor")).submit(()->{}).get(5,TimeUnit.SECONDS);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        // Wait for this operation's callback, not every future timer/animation in the Activity.
+        for(int i=0;i<100&&(Boolean)get(activity,"busy");i++)Shadows.shadowOf(Looper.getMainLooper()).runOneTask();
+        assertFalse("The operation callback did not finish",(Boolean)get(activity,"busy"));
     }
     @Test public void choosingFilesAgainAccumulatesAndOnlyCrossRemoves()throws Exception{
         choose("content://docs/a.jpg");choose("content://docs/b.jpg");choose("content://docs/a.jpg");
