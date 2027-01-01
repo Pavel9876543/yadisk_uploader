@@ -152,6 +152,8 @@ class YadiskClient:
                    for file in files}
         seen = {}
         for file, target in targets.items():
+            if not is_video(file):
+                continue
             key = target.casefold()
             if key in seen:
                 raise ValueError(f"Файлы {seen[key].name} и {file.name} получат одинаковое имя на Диске: {target}")

@@ -58,6 +58,12 @@ class VideoUploadTest(unittest.TestCase):
         self.assertEqual(self.server.paths, {"/"})
         self.assertEqual(self.server.events, [])
 
+    def test_photo_names_are_not_normalized(self):
+        result = self.run_upload(["photo.JPG", "photo.jpg"])
+        self.assertEqual(result.uploaded, 2)
+        self.assertEqual(set(self.server.uploaded), {"/Видео/photo.JPG", "/Видео/photo.jpg"})
+        self.assertEqual(self.server.moves, [])
+
     def test_failed_rename_keeps_staging_and_continues_next_video(self):
         original = FakeDisk.move
         def move(disk, source, target, **kwargs):
