@@ -29,12 +29,17 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --self-test "%RUNNER_TEMP%\source-self-test.json"
       - name: Run Python tests
+        timeout-minutes: 3
         shell: cmd
         working-directory: 'Я.Диск uploader'
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: '1'
-        run: .venv\Scripts\python.exe -m unittest discover -s tests -v
+        run: >-
+          .venv\Scripts\python.exe -c "import faulthandler,sys,unittest;
+          faulthandler.dump_traceback_later(60, exit=True);
+          suite=unittest.defaultTestLoader.discover('tests');
+          sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
