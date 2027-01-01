@@ -25,6 +25,7 @@ def build():
         [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
          "--name", app.name, "--contents-directory", "_internal",
          "--paths", str(ROOT / "app"),
+         "--additional-hooks-dir", str(ROOT / "packaging/hooks"),
          "--hidden-import", "PyQt5.QtCore", "--hidden-import", "PyQt5.QtGui",
          "--hidden-import", "PyQt5.QtWidgets",
          "--collect-submodules", "yadisk",

@@ -2,6 +2,12 @@
 rem Internal helper, called from launch/build scripts in the project directory.
 set "PYTHON_CMD=%~dp0.venv\Scripts\python.exe"
 if exist "%PYTHON_CMD%" goto check_python
+python -c "import sys; assert sys.version_info >= (3,10)" >nul 2>nul
+if errorlevel 1 goto use_launcher
+python -m venv "%~dp0.venv"
+if errorlevel 1 exit /b 1
+goto check_python
+:use_launcher
 where py >nul 2>nul
 if errorlevel 1 goto use_python
 py -3 -m venv "%~dp0.venv"
