@@ -98,8 +98,11 @@ class NativeSourceLauncherTest(unittest.TestCase):
             env.update(CI="true", APPDATA=str(Path(tmp) / "AppData"), PYTHONUTF8="1")
 
             def start(marker):
-                command = f'call "{project / "run.bat"}" --wait --self-test "{marker}"'
-                result = subprocess.run([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", command],
+                # cmd.exe uses its own quoting rules, not the C runtime quoting
+                # used by subprocess.list2cmdline for an argument list.
+                comspec = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe")])
+                command = f'{comspec} /d /s /c ""{project / "run.bat"}" --wait --self-test "{marker}""'
+                result = subprocess.run(command,
                                         cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         creationflags=subprocess.CREATE_NO_WINDOW, timeout=100)
                 log = project / "run_install.log"
