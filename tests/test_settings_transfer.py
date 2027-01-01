@@ -157,6 +157,12 @@ class SelectionAndImportUiTest(unittest.TestCase):
             apply_settings.assert_not_called()
         self.assertIn("сначала экспортировать", dialog.setText.call_args.args[0])
 
+    def test_export_cannot_overwrite_the_live_configuration_file(self):
+        before = self.service.config_path.read_bytes()
+        with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(self.service.config_path), "")), patch("ui.main_window.QMessageBox.warning"):
+            self.assertFalse(self.window._export_settings())
+        self.assertEqual(self.service.config_path.read_bytes(), before)
+
     def test_global_progress_supports_indeterminate_percent_and_completion(self):
         self.window._operation_started("Сохранение приписки…")
         self.assertFalse(self.window.operation_panel.isHidden()); self.assertEqual(self.window.operation_progress.maximum(), 0)

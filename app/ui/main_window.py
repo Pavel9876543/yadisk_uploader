@@ -244,9 +244,15 @@ class MainWindow(QWidget):
             return False
         self._operation_started("Экспорт настроек…")
         try:
+            transfer = self._settings_transfer()
+            protected = (self.config_service.config_path, self.config_service.settings_path,
+                         self.env_service.env_path, transfer.profiles_path,
+                         self.config_service.config_path.with_name(self.config_service.config_path.name + ".bak"))
+            if Path(path).resolve() in {file.resolve() for file in protected}:
+                raise ConfigError("Выберите отдельный файл для экспорта, чтобы не заменить рабочие настройки программы.")
             if not self._save_paths():
                 raise ConfigError("Не удалось сохранить локальные папки.")
-            atomic_write(Path(path), self._settings_transfer().export())
+            atomic_write(Path(path), transfer.export())
             QMessageBox.information(self, "Экспорт", "Все настройки сохранены в JSON. Файл содержит токен Яндекс.Диска.")
             return True
         except Exception as exc:

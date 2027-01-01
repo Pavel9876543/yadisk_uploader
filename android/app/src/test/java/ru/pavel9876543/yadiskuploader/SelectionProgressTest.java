@@ -36,6 +36,8 @@ public class SelectionProgressTest {
     @Before public void setup()throws Exception{
         UploadService.state=new UploadService.State(false,"Ожидание","",0);
         controller=Robolectric.buildActivity(MainActivity.class).create();activity=controller.get();
+        // Tests call refresh explicitly. A repeating UI timer must not keep idle() draining forever.
+        ((android.os.Handler)get(activity,"handler")).removeCallbacks((Runnable)get(activity,"tick"));
         String raw=SettingsTransferTest.config();
         set(activity,"bundledJson",raw);set(activity,"configJson",raw);set(activity,"jsonDraft",raw);
         set(activity,"config",AppConfig.parse(raw));set(activity,"installedVersion","1.1.5");
