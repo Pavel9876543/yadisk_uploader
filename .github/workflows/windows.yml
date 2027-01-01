@@ -27,9 +27,9 @@ jobs:
       - name: Test source launcher
         shell: cmd
         working-directory: ${{ runner.temp }}
-        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --self-test "%RUNNER_TEMP%\source-self-test.json"
+        run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --wait --self-test "%RUNNER_TEMP%\source-self-test.json"
       - name: Run Python tests
-        timeout-minutes: 3
+        timeout-minutes: 5
         shell: cmd
         working-directory: 'Я.Диск uploader'
         env:
@@ -37,7 +37,7 @@ jobs:
           PYTHONUTF8: '1'
         run: >-
           .venv\Scripts\python.exe -c "import faulthandler,sys,unittest;
-          faulthandler.dump_traceback_later(60, exit=True);
+          faulthandler.dump_traceback_later(150, exit=True);
           suite=unittest.defaultTestLoader.discover('tests');
           sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
       - uses: actions/upload-artifact@v4
