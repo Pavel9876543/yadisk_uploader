@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 rem Internal helper, called from launch/build scripts in the project directory.
 set "PYTHON_CMD=%~dp0.venv\Scripts\python.exe"
 if exist "%PYTHON_CMD%" goto check_python
