@@ -104,6 +104,9 @@ class SuffixThread(QThread):
                 self.service.rename(self.day, self.destinations, self.suffix)
             elif self.action == "unlock":
                 self.value = self.service.release_stale_lock()
+            elif self.action == "save" and isinstance(self.suffix, tuple):
+                suffix, previous = self.suffix
+                self.service.save(self.day, suffix, expected=previous)
             else:
                 self.service.save(self.day, self.suffix)
         except Exception as exc:
@@ -710,11 +713,21 @@ class MainWindow(QWidget):
         except ConfigError as exc:
             QMessageBox.warning(self, "Приписки", str(exc))
             return
-        if not suffix and QMessageBox.question(self, "Удалить приписку",
-            "Удалить сохранённую приписку для выбранной даты?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        day = self.registry_date
+        self._start_suffix_task("lookup", day, callback=lambda previous: self._confirm_registry_change(day, previous, suffix))
+
+    def _confirm_registry_change(self, day, previous, suffix):
+        if previous is not None:
+            answer = QMessageBox.question(self, "Изменить приписку?",
+                f"Дата: {day:%d.%m.%Y}\nСейчас: «{previous}»\nНовая приписка: «{suffix or 'удалить приписку'}»\n\n"
+                "Действительно хотите изменить приписку?", QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel)
+            if answer != QMessageBox.Ok:
+                self.registry_status.setText("Изменение приписки отменено.")
+                return
+        elif not suffix:
+            self.registry_status.setText("На эту дату приписки нет.")
             return
-        self._start_suffix_task("save", self.registry_date, suffix,
+        self._start_suffix_task("save", day, (suffix, previous),
             callback=lambda _: self.registry_status.setText("Приписка сохранена на Яндекс.Диске." if suffix
                                                            else "Приписка удалена."))
 

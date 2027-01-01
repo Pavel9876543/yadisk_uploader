@@ -61,7 +61,7 @@ class SettingsTransferTest(unittest.TestCase):
         self.transfer.apply(parse_settings(data))
         self.assertEqual(self.env.load_token(), "saved-token")
         self.assertEqual(self.service.load_local_paths()["video"], "D:/Видео")
-        self.assertEqual(self.service.load().app.version, "1.1.5")
+        self.assertEqual(self.service.load().app.version, self.document["app"]["version"])
         self.assertEqual(self.service.load().app.registry_path, "/Другие/Приписки.txt")
 
     def test_invalid_export_never_changes_any_working_file(self):
@@ -110,11 +110,11 @@ class SettingsTransferTest(unittest.TestCase):
     def test_windows_update_migrates_known_paths_without_losing_custom_data(self):
         old = deepcopy(self.document); old["app"].update(version="1.1.4", android_apk_path="/Медиатека/Софт/Windows/YadiskUploader_android.apk")
         self.path.write_text(json.dumps(old), encoding="utf-8")
-        archive = self.root / "release.zip"; make_archive(archive, version="1.1.5")
+        archive = self.root / "release.zip"; make_archive(archive, version=self.document["app"]["version"])
         app = parse_routing(old).app; disk = MemoryDisk({app.windows_archive: archive.read_bytes()})
         work = self.root / "work"; work.mkdir()
         with patch("services.update_service.tempfile.mkdtemp", return_value=str(work)):
-            prepared = UpdateService(app, "token", config_path=self.path, disk_factory=lambda: disk).prepare(Release("1.1.5"))
+            prepared = UpdateService(app, "token", config_path=self.path, disk_factory=lambda: disk).prepare(Release(self.document["app"]["version"]))
         actual = json.loads((prepared.stage_dir / "_internal/config/config.json").read_text(encoding="utf-8"))
         self.assertEqual(actual, self.document)
 

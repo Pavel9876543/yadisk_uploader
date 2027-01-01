@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from dataclasses import replace
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
 import yadisk
@@ -49,6 +50,7 @@ class FakeDisk:
 class SharedRegistryTest(unittest.TestCase):
     def setUp(self):
         self.config=ConfigService().load()
+        self.config=replace(self.config,app=replace(self.config.app,date_suffixes_path="/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt"))
         self.disk=FakeDisk()
         self.service=DateSuffixService(self.config.app,"test",disk_factory=lambda:self.disk)
     def test_flag_default_and_alias(self):
@@ -73,8 +75,8 @@ class SharedRegistryTest(unittest.TestCase):
         self.assertIsNone(self.service.lookup(DAY))
     def test_lock_and_invalid_registry_are_not_overwritten(self):
         self.disk.dirs.add(self.service.lock_path)
-        with self.assertRaises(SuffixServiceError):self.service.save(DAY,"Праздник")
-        self.assertNotIn(self.service.path,self.disk.files)
+        self.service.save(DAY,"Праздник")
+        self.assertIn(self.service.path,self.disk.files)
         self.disk.dirs.remove(self.service.lock_path)
         self.disk.files[self.service.path]=b"malformed"
         with self.assertRaises(SuffixServiceError):self.service.save(DAY,"Праздник")

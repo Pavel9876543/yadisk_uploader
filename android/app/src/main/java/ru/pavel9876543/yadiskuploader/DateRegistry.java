@@ -14,6 +14,7 @@ final class DateRegistry {
     interface Store {
         byte[] read(String path,int max)throws Exception;
         void write(String path,byte[] content)throws Exception;
+        default void writeFile(String path,java.io.File file)throws Exception{write(path,java.nio.file.Files.readAllBytes(file.toPath()));}
         void ensureDir(String path)throws Exception;
         void requireDir(String path)throws Exception;
         boolean mkdirUnique(String path)throws Exception;
@@ -37,8 +38,13 @@ final class DateRegistry {
         Plan(String parent,String target,Pattern pattern){this.parent=parent;this.target=target;this.pattern=pattern;}
     }
     final AppConfig config;final Store store;final String path;
+    final java.io.File temporaryDirectory;
     DateRegistry(AppConfig config,Store store){
+        this(config,store,null);
+    }
+    DateRegistry(AppConfig config,Store store,java.io.File temporaryDirectory){
         this.config=config;this.store=store;this.path=config.registryPath;
+        this.temporaryDirectory=temporaryDirectory;
     }
     static Map<LocalDate,String> parse(byte[] raw)throws Exception{
         if(raw.length>MAX_BYTES)throw new IllegalArgumentException("Файл приписок слишком большой");
@@ -72,23 +78,37 @@ final class DateRegistry {
     }
     String lookup(LocalDate day)throws Exception{return read().get(day);}
     void save(LocalDate day,String suffix)throws Exception{
+        save(day,suffix,null,false);
+    }
+    void save(LocalDate day,String suffix,String previous)throws Exception{
+        save(day,suffix,previous,true);
+    }
+    private void save(LocalDate day,String suffix,String approved,boolean checkApproved)throws Exception{
         suffix=AppConfig.validateSuffix(suffix);
-        store.requireDir(parent());
-        String lock=path+".lock";
-        if(!store.mkdirUnique(lock))throw new IllegalStateException("Файл приписок заблокирован текущей или незавершённой операцией. Если другие устройства закончили работу, в настройках нажмите «Снять зависшую блокировку». Путь: "+lock);
+        java.io.File local=java.io.File.createTempFile("yadisk-suffix-",".txt",temporaryDirectory);
         Exception failure=null;
         try{
-            Map<LocalDate,String> data=read();
+            store.requireDir(parent());
+            byte[] downloaded=store.read(path,MAX_BYTES);
+            java.nio.file.Files.write(local.toPath(),downloaded==null?new byte[0]:downloaded);
+            Map<LocalDate,String> data=parse(java.nio.file.Files.readAllBytes(local.toPath()));
+            String previous=data.get(day);
+            if(checkApproved&&!java.util.Objects.equals(previous,approved))
+                throw new IllegalStateException("Приписка на эту дату изменилась. Сейчас: «"+(previous==null?"нет":previous)+"». Нажмите «Сохранить» ещё раз, чтобы подтвердить замену.");
+            Map<LocalDate,String> latest=read();
+            if(!java.util.Objects.equals(previous,latest.get(day)))
+                throw new IllegalStateException("Приписка изменилась во время операции. Нажмите «Сохранить» ещё раз для подтверждения.");
+            data=latest;
             if(suffix.isEmpty())data.remove(day);else data.put(day,suffix);
             byte[] expected=encode(data);
-            store.write(path,expected);
+            java.nio.file.Files.write(local.toPath(),expected);
+            store.writeFile(path,local);
             byte[] saved=store.read(path,MAX_BYTES);
             if(!java.util.Arrays.equals(expected,saved))throw new IllegalStateException("Не удалось подтвердить сохранение файла приписок. Проверьте файл и повторите попытку: "+path);
         }catch(Exception e){failure=e;throw e;}finally{
-            try{store.releaseLock(lock);}catch(Exception e){
-                String warning="Не удалось снять блокировку файла приписок: "+lock+". Проверьте её после завершения всех операций.";
-                if(failure==null)throw new IllegalStateException("Запись сохранена. "+warning,e);
-                failure.addSuppressed(new IllegalStateException(warning,e));
+            if(local.exists()&&!local.delete()){
+                java.io.IOException cleanup=new java.io.IOException("Не удалось удалить временный файл приписки с устройства");
+                if(failure==null)throw cleanup;else failure.addSuppressed(cleanup);
             }
         }
     }

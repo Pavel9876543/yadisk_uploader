@@ -8,7 +8,7 @@ final class LocationUpgrade {
         JSONObject root=new JSONObject(raw),bundled=new JSONObject(bundledRaw);
         JSONObject app=root.getJSONObject("app"),defaults=bundled.getJSONObject("app");
         String old=app.optString("version");
-        if((!old.equals("1.1.3")&&!old.equals("1.1.4"))||!defaults.optString("version").equals("1.1.5"))return raw;
+        if((!old.equals("1.1.3")&&!old.equals("1.1.4"))||(!defaults.optString("version").equals("1.1.5")&&!defaults.optString("version").equals("1.1.6")))return raw;
         String[][] replaced={
             {"android_apk_path","/Медиатека/Софт/Windows/YadiskUploader_android.apk"},
             {"android_version_path","/Медиатека/Софт/Windows/YadiskUploader_android_версия.txt"},

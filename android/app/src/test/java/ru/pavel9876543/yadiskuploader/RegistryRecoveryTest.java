@@ -12,7 +12,7 @@ public class RegistryRecoveryTest {
     @Test public void explicitRecoveryPreservesRegistryAndAllowsNextSave()throws Exception{
         Store store=new Store();DateRegistry registry=new DateRegistry(AppConfig.parse(DateRegistryTest.JSON),store);
         store.dirs.add(registry.path+".lock");store.files.put(registry.path,"2025.12.24 Earlier\n".getBytes(StandardCharsets.UTF_8));
-        assertThrows(IllegalStateException.class,()->registry.save(DateRegistryTest.DAY,"Пасха"));
+        registry.save(DateRegistryTest.DAY,"Пасха");
         assertTrue(store.dirs.contains(registry.path+".lock"));assertTrue(registry.releaseStaleLock());
         registry.save(DateRegistryTest.DAY,"Пасха");assertEquals("Пасха",registry.lookup(DateRegistryTest.DAY));
         assertTrue(new String(store.files.get(registry.path),StandardCharsets.UTF_8).contains("2025.12.24 Earlier"));

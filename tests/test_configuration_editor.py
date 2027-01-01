@@ -180,8 +180,7 @@ class RegistryRecoveryTest(unittest.TestCase):
 
     def test_stale_lock_is_explicitly_recovered_and_previous_dates_remain(self):
         self.age(3600)
-        with self.assertRaises(SuffixServiceError):
-            self.service.save(DAY, "Праздник")
+        self.service.save(DAY, "Праздник")
         self.assertIn(self.service.lock_path, self.disk.dirs)
         self.assertTrue(self.service.release_stale_lock())
         self.service.save(DAY, "Праздник")

@@ -57,6 +57,8 @@ public final class MainActivity extends Activity {
     private ArrayList<Uri> files=new ArrayList<>();
     private boolean busy, destroyed;
     private DiskClient.Cancellation remoteCancel;
+    interface DiskFactory{DiskClient create(String token,DiskClient.Cancellation cancellation);}
+    DiskFactory diskFactory=DiskClient::new;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
     private LinearLayout outer,content,nav,fileSelectionList;
@@ -388,7 +390,7 @@ public final class MainActivity extends Activity {
         if(token==null||token.trim().isEmpty()){alert("Токен","Сначала сохраните токен в настройках.");return;}
         busy=true;operationPercent=-1;remoteCancel=new DiskClient.Cancellation();DiskClient.Cancellation cancellation=remoteCancel;refresh();
         executor.execute(()->{
-            try{T result=work.run(new DiskClient(token,cancellation));cancellation.check();
+            try{T result=work.run(diskFactory.create(token,cancellation));cancellation.check();
                 runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;refresh();try{complete.accept(result);}catch(Exception e){alert("Операция",message(e));}});
             }catch(Exception e){runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;updatePercent=-2;refresh();
                 if(tab==1){updateStatus="";registryStatus="";refresh();}
@@ -531,11 +533,17 @@ public final class MainActivity extends Activity {
         if(config==null){alert("JSON",configError);return;}
         try{
             String suffix=AppConfig.validateSuffix(registryDraft);LocalDate date=registryDate;
-            Runnable save=()->remote("Сохранение приписки…",disk->{new DateRegistry(config,disk).save(date,suffix);return true;},ok->{
-                registryStatus=suffix.isEmpty()?"Приписка удалена.":"Приписка сохранена на Яндекс.Диске.";refresh();});
-            if(suffix.isEmpty())new AlertDialog.Builder(this).setTitle("Удалить приписку?").setMessage("Удалить сохранённую приписку на выбранную дату?")
-                    .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w)->save.run()).show();else save.run();
+            remote("Чтение текущей приписки…",disk->new DateRegistry(config,disk).lookup(date),previous->confirmRegistryChange(date,previous,suffix));
         }catch(Exception e){alert("Приписка",message(e));}
+    }
+    void confirmRegistryChange(LocalDate day,String previous,String suffix){
+        Runnable save=()->remote("Сохранение приписки…",disk->{new DateRegistry(config,disk,getCacheDir()).save(day,suffix,previous);return true;},ok->{
+            registryStatus=suffix.isEmpty()?"Приписка удалена.":"Приписка сохранена на Яндекс.Диске.";refresh();});
+        if(previous!=null)new AlertDialog.Builder(this).setTitle("Изменить приписку?")
+                .setMessage("Дата: "+AppConfig.DATE.format(day)+"\nСейчас: «"+previous+"»\nНовая приписка: «"+(suffix.isEmpty()?"удалить приписку":suffix)+"»\n\nДействительно хотите изменить приписку?")
+                .setNegativeButton("Отмена",(d,w)->{registryStatus="Изменение приписки отменено.";refresh();})
+                .setPositiveButton("OK",(d,w)->save.run()).show();
+        else if(suffix.isEmpty()){registryStatus="На эту дату приписки нет.";refresh();}else save.run();
     }
     void inspectFolders(){
         if(config==null){alert("JSON",configError);return;}

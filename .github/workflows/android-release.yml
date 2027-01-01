@@ -5,8 +5,8 @@ on:
       test_scope:
         description: Test scope
         type: choice
-        default: updates
-        options: [updates, configuration, all]
+        default: registry
+        options: [registry, updates, configuration, all]
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
@@ -65,8 +65,10 @@ jobs:
         working-directory: android
         run: |
           args=()
-          scope="${{ inputs.test_scope || 'updates' }}"
-          if [ "$scope" = configuration ]; then
+          scope="${{ inputs.test_scope || 'registry' }}"
+          if [ "$scope" = registry ]; then
+            args=(--tests '*RegistryClientCopyTest' --tests '*RegistryConfirmationTest' --tests '*RedirectTransferTest')
+          elif [ "$scope" = configuration ]; then
             args=(--tests '*ConfigurationFormTest' --tests '*RegistryRecoveryTest')
           elif [ "$scope" != all ]; then
             args=(--tests '*RedirectTransferTest' --tests '*SettingsTransferTest' --tests '*SelectionProgressTest' --tests '*AndroidUpdateTest')
