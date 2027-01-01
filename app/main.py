@@ -4,19 +4,12 @@ import traceback
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from ui.main_window import MainWindow
+from ui.qt_runtime import configure_qt_plugins
 from utils.logger import LOG_PATH, logger
 
 
 def main():
-    # Qt5's embedded qt.conf can corrupt a Cyrillic install path on Windows.
-    # Pass the wheel/bundle plugin directory directly as a Unicode Qt string.
-    if sys.platform == "win32":
-        from pathlib import Path
-        import PyQt5
-        from PyQt5.QtCore import QCoreApplication
-        plugins = Path(PyQt5.__file__).parent / "Qt5" / "plugins"
-        if plugins.is_dir():
-            QCoreApplication.setLibraryPaths([str(plugins)])
+    configure_qt_plugins()
     app = QApplication(sys.argv)
     window = MainWindow()
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":

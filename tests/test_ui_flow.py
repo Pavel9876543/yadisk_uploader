@@ -13,12 +13,14 @@ from PyQt5.QtWidgets import QApplication, QInputDialog, QFileDialog, QMessageBox
 from core.upload_task import UploadTask
 from services.config_service import ConfigService, CONFIG_PATH
 from ui.main_window import MainWindow
+from ui.qt_runtime import configure_qt_plugins
 from services.update_service import Release, PreparedUpdate
 
 
 class MainWindowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        configure_qt_plugins()
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
