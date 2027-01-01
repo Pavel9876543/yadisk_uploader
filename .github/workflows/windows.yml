@@ -5,8 +5,8 @@ on:
       test_scope:
         description: Test scope
         type: choice
-        default: configuration
-        options: [configuration, all]
+        default: updates
+        options: [updates, configuration, all]
   push:
     branches: [main]
   pull_request:
@@ -41,11 +41,12 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: '1'
-          TEST_SCOPE: ${{ inputs.test_scope || 'configuration' }}
+          TEST_SCOPE: ${{ inputs.test_scope || 'updates' }}
         run: >-
           .venv\Scripts\python.exe -c "import faulthandler,sys,unittest,os;
           faulthandler.dump_traceback_later(150, exit=True);
-          suite=unittest.defaultTestLoader.discover('tests', pattern='test*.py' if os.environ['TEST_SCOPE']=='all' else 'test_configuration_editor.py');
+          patterns=['test*.py'] if os.environ['TEST_SCOPE']=='all' else ['test_configuration_editor.py'] if os.environ['TEST_SCOPE']=='configuration' else ['test_settings_transfer.py','test_configuration_editor.py'];
+          suite=unittest.TestSuite(unittest.defaultTestLoader.discover('tests', pattern=p) for p in patterns);
           sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
       - uses: actions/upload-artifact@v4
         if: always()

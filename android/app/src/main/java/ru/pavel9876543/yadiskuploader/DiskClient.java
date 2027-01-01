@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class DiskClient implements DateRegistry.Store {
     private static final String API="https://cloud-api.yandex.net/v1/disk";
     private static final int BUFFER=128*1024;
+    private static final int MAX_REDIRECTS=5;
+    static final class RedirectError extends IOException{RedirectError(String message){super(message);}}
     private long operationTimeoutNanos=TimeUnit.MINUTES.toNanos(5);
     static final class SourceError extends IOException{
         SourceError(String message,Throwable cause){super(message,cause);}
@@ -84,11 +86,17 @@ class DiskClient implements DateRegistry.Store {
         for(int i=0;i<params.length;i+=2)result.append(i==0?'?':'&').append(enc(params[i])).append('=').append(enc(params[i+1]));
         return result.toString();
     }
+    static URL checkedAddress(String address,boolean auth)throws Exception{
+        URL url=new URL(address);
+        url.toURI();
+        if(!"https".equalsIgnoreCase(url.getProtocol())||url.getHost().isEmpty()||url.getUserInfo()!=null||
+                (url.getPort()!=-1&&url.getPort()!=443)||
+                (auth&&!"cloud-api.yandex.net".equalsIgnoreCase(url.getHost())))throw new IOException("Недопустимый адрес Яндекс.Диска");
+        return url;
+    }
     HttpURLConnection connect(String address,String method,boolean auth)throws Exception{
         cancel.check();
-        URL url=new URL(address);
-        if(!"https".equals(url.getProtocol())||url.getUserInfo()!=null||
-                (auth&&!"cloud-api.yandex.net".equalsIgnoreCase(url.getHost())))throw new IOException("Недопустимый адрес Яндекс.Диска");
+        URL url=checkedAddress(address,auth);
         HttpURLConnection conn=(HttpURLConnection)url.openConnection();
         conn.setConnectTimeout(15000);conn.setReadTimeout(180000);conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
@@ -97,6 +105,30 @@ class DiskClient implements DateRegistry.Store {
         return conn;
     }
     void close(HttpURLConnection conn){cancel.remove(conn);conn.disconnect();}
+    static boolean redirected(int status){return status==301||status==302||status==303||status==307||status==308;}
+    String redirectAddress(String address,HttpURLConnection conn,boolean auth)throws Exception{
+        String location=conn.getHeaderField("Location");
+        if(location==null||location.trim().isEmpty())throw new RedirectError("Яндекс.Диск не указал адрес перенаправления");
+        try{
+            String next=new URL(new URL(address),location).toExternalForm();checkedAddress(next,auth);return next;
+        }catch(Exception e){throw new RedirectError("Яндекс.Диск вернул недопустимый адрес перенаправления");}
+    }
+    HttpURLConnection get(String address,boolean auth)throws Exception{
+        Set<String> visited=new HashSet<>();
+        for(int hops=0;;hops++){
+            cancel.check();
+            URL url=checkedAddress(address,auth);
+            if(!visited.add(url.toExternalForm()))throw new RedirectError("Яндекс.Диск вернул зацикленное перенаправление");
+            HttpURLConnection conn=connect(address,"GET",auth);
+            boolean keep=false;
+            try{
+                int status=conn.getResponseCode();cancel.check();
+                if(!redirected(status)){keep=true;return conn;}
+                if(hops>=MAX_REDIRECTS)throw new RedirectError("Слишком много перенаправлений Яндекс.Диска");
+                address=redirectAddress(address,conn,auth);
+            }finally{if(!keep)close(conn);}
+        }
+    }
     byte[] readLimit(InputStream source,int limit)throws Exception{
         try(InputStream in=source;ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] buf=new byte[BUFFER];int n;
@@ -114,7 +146,7 @@ class DiskClient implements DateRegistry.Store {
         return new DiskError(status,code);
     }
     JSONObject api(String method,String address,int... accepted)throws Exception{
-        HttpURLConnection c=connect(address,method,true);
+        HttpURLConnection c="GET".equals(method)?get(address,true):connect(address,method,true);
         try{
             int status=c.getResponseCode();
             boolean ok=false;for(int a:accepted)if(status==a)ok=true;
@@ -135,7 +167,7 @@ class DiskClient implements DateRegistry.Store {
             catch(Cancelled e){throw e;}
             catch(IOException e){
                 cancel.check();
-                if(attempt>=2||e instanceof SourceError||e instanceof DiskError&&!((DiskError)e).retryable())throw e;
+                if(attempt>=2||e instanceof SourceError||e instanceof RedirectError||e instanceof DiskError&&!((DiskError)e).retryable())throw e;
                 for(int waited=0;waited<(attempt+1)*8;waited++){cancel.check();Thread.sleep(250);}
             }
         }
@@ -259,28 +291,38 @@ class DiskClient implements DateRegistry.Store {
             }
             String href;
             try{href=link(path,true,overwrite);}catch(DiskError e){if(!overwrite&&e.status==409){Meta current=meta(path);if(current!=null&&"file".equals(current.type))return false;}throw e;}
-            HttpURLConnection connection=connect(href,"PUT",false);
-            try{
-                connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/octet-stream");
-                if(size>=0)connection.setFixedLengthStreamingMode(size);else connection.setChunkedStreamingMode(BUFFER);
-                long done=0;progress.update(0,size);
-                try(InputStream in=openSource(input);OutputStream out=connection.getOutputStream()){
-                    byte[] buf=new byte[BUFFER];int n;
-                    while((n=in.read(buf))!=-1){
-                        cancel.check();
-                        if(size>=0&&n>size-done)throw new SourceError("Размер исходного файла изменился. Выберите файл заново.",null);
-                        out.write(buf,0,n);done+=n;progress.update(done,size);
+            Set<String> visited=new HashSet<>();
+            for(int hops=0;;hops++){
+                cancel.check();checkedAddress(href,false);
+                if(!visited.add(href))throw new RedirectError("Яндекс.Диск вернул зацикленное перенаправление загрузки");
+                HttpURLConnection connection=connect(href,"PUT",false);
+                try{
+                    connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/octet-stream");
+                    if(size>=0)connection.setFixedLengthStreamingMode(size);else connection.setChunkedStreamingMode(BUFFER);
+                    long done=0;progress.update(0,size);
+                    try(InputStream in=openSource(input);OutputStream out=connection.getOutputStream()){
+                        byte[] buf=new byte[BUFFER];int n;
+                        while((n=in.read(buf))!=-1){
+                            cancel.check();
+                            if(size>=0&&n>size-done)throw new SourceError("Размер исходного файла изменился. Выберите файл заново.",null);
+                            out.write(buf,0,n);done+=n;progress.update(done,size);
+                        }
+                        if(size>=0&&done!=size)throw new SourceError("Исходный файл прочитан не полностью или его размер изменился. Выберите файл заново.",null);
                     }
-                    if(size>=0&&done!=size)throw new SourceError("Исходный файл прочитан не полностью или его размер изменился. Выберите файл заново.",null);
-                }
-                cancel.check();
-                int status=connection.getResponseCode();
-                if(status!=201&&status!=200&&status!=202){
-                    if(!overwrite&&status==409){Meta current=meta(path);if(current!=null&&"file".equals(current.type))return false;}
-                    throw error(connection,status);
-                }
-                return true;
-            }finally{close(connection);}
+                    cancel.check();
+                    int status=connection.getResponseCode();
+                    if(redirected(status)){
+                        if(status==303)throw new RedirectError("Яндекс.Диск предложил сменить метод загрузки. Сохранение файла не подтверждено");
+                        if(hops>=MAX_REDIRECTS)throw new RedirectError("Слишком много перенаправлений загрузки Яндекс.Диска");
+                        href=redirectAddress(href,connection,false);continue;
+                    }
+                    if(status!=201&&status!=200&&status!=202){
+                        if(!overwrite&&status==409){Meta current=meta(path);if(current!=null&&"file".equals(current.type))return false;}
+                        throw error(connection,status);
+                    }
+                    return true;
+                }finally{close(connection);}
+            }
         });
     }
     boolean uploadVideo(String path,long size,Input input,Progress progress)throws Exception{
@@ -332,7 +374,7 @@ class DiskClient implements DateRegistry.Store {
     }
     void download(String path,OutputStream output,long size,Progress progress)throws Exception{
         String href=link(path,false,false);
-        HttpURLConnection conn=connect(href,"GET",false);
+        HttpURLConnection conn=get(href,false);
         try{
             int status=conn.getResponseCode();
             if(status!=200)throw error(conn,status);

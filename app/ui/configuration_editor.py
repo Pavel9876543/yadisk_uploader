@@ -17,13 +17,16 @@ APP_FIELDS = (
     ("windows_archive_path", "ZIP для Windows"), ("windows_version_path", "Файл версии Windows"),
     ("android_apk_path", "APK для Android"), ("android_version_path", "Файл версии Android"),
     ("date_suffixes_path", "Общий файл приписок"),
+    ("settings_path", "JSON настроек на Яндекс.Диске"),
 )
 
 
 class ConfigurationEditor(QScrollArea):
-    def __init__(self, service, before_save, on_saved, parent=None):
+    def __init__(self, service, before_save, on_saved, parent=None, on_complete=None, transfer_actions=None):
         super().__init__(parent)
         self.service, self.before_save, self.on_saved = service, before_save, on_saved
+        self.on_complete = on_complete
+        self.transfer_actions = transfer_actions
         self.setWidgetResizable(True)
         self.reload()
 
@@ -78,6 +81,18 @@ class ConfigurationEditor(QScrollArea):
         hint = QLabel("Редкие настройки. Изменения применяются только после сохранения. Токен и локальные папки сохраняются отдельно.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        if self.transfer_actions:
+            export, import_, remote = self.transfer_actions
+            row = QHBoxLayout()
+            self.button(row, "Экспорт JSON…", export)
+            self.button(row, "Импорт JSON…", import_)
+            layout.addLayout(row)
+            row = QHBoxLayout()
+            self.button(row, "Обновить настройки через Яндекс.Диск", remote)
+            layout.addLayout(row)
+            note = QLabel("Полный экспорт содержит токен и локальные папки. Перед импортом рекомендуется сохранить текущие настройки.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
         row = QHBoxLayout()
         self.save_button = self.button(row, "Сохранить конфигурацию", self.save)
         self.button(row, "Перечитать", self.reload)
@@ -152,11 +167,16 @@ class ConfigurationEditor(QScrollArea):
         self.rebuild()
 
     def save(self):
+        started = False
         try:
             self.before_save()
+            started = True
             config = self.service.save_document(self.document, self.original)
             self.original = deepcopy(self.document)
             self.on_saved(config)
             self.status.setText("Конфигурация сохранена. Предыдущий JSON: config.json.bak")
         except (ConfigError, OSError, ValueError) as exc:
             self.status.setText(str(exc))
+        finally:
+            if started and self.on_complete:
+                self.on_complete()

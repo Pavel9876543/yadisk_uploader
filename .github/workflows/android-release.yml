@@ -5,8 +5,8 @@ on:
       test_scope:
         description: Test scope
         type: choice
-        default: configuration
-        options: [configuration, all]
+        default: updates
+        options: [updates, configuration, all]
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
@@ -64,8 +64,11 @@ jobs:
         working-directory: android
         run: |
           args=()
-          if [ "${{ inputs.test_scope || 'configuration' }}" != all ]; then
+          scope="${{ inputs.test_scope || 'updates' }}"
+          if [ "$scope" = configuration ]; then
             args=(--tests '*ConfigurationFormTest' --tests '*RegistryRecoveryTest')
+          elif [ "$scope" != all ]; then
+            args=(--tests '*RedirectTransferTest' --tests '*SettingsTransferTest' --tests '*SelectionProgressTest' --tests '*AndroidUpdateTest')
           fi
           ./gradlew --no-daemon :app:testReleaseUnitTest "${args[@]}" :app:lintRelease :app:publishRelease
       - name: Show Android test results

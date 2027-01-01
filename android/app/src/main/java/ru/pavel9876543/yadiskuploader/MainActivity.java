@@ -46,7 +46,7 @@ import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
     private static final String PREFS="yadisk_private";
-    private static final int PICK_FOLDER=10,PICK_FILES=11,PICK_DEFAULT=12,INSTALL_PERMISSION=13,NOTIFICATIONS=14;
+    private static final int PICK_FOLDER=10,PICK_FILES=11,PICK_DEFAULT=12,INSTALL_PERMISSION=13,NOTIFICATIONS=14,PICK_IMPORT=15,PICK_EXPORT=16;
     private static final int BG=0xFFEAF1F3, WHITE=0xFFFFFFFF, TEXT=0xFF203746, MUTED=0xFF526879, TEAL=0xFF087F72;
     private SharedPreferences prefs;
     private AppConfig config;
@@ -59,7 +59,14 @@ public final class MainActivity extends Activity {
     private DiskClient.Cancellation remoteCancel;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
-    private LinearLayout outer,content,nav;
+    private LinearLayout outer,content,nav,fileSelectionList;
+    private final List<Button> fileRemoveButtons=new ArrayList<>();
+    private TextView operationLabel;
+    private ProgressBar operationProgress;
+    private String operationTitle="Обращение к Яндекс.Диску…";
+    private int operationPercent=-1;
+    private String pendingExport;
+    private SettingsTransfer.Parsed resumeImport;
     private TextView header,sourceLabel,stateText,stateDetail,registryStatusView,updateStatusView;
     private ProgressBar uploadProgress,updateProgress;
     private Button send,folderButton,filesButton,clearButton,cancelUpload,updateButton,cancelRemote;
@@ -82,6 +89,13 @@ public final class MainActivity extends Activity {
                 bundledJson=new String(out.toByteArray(),StandardCharsets.UTF_8);
             }
             configJson=prefs.getString("config_json",bundledJson);
+            String migrated=LocationUpgrade.migrate(configJson,bundledJson);
+            if(!migrated.equals(configJson)){
+                migrated=normalizeInstalledMetadata(migrated);AppConfig.parse(migrated);
+                if(!prefs.edit().putString("config_json_backup",configJson).putString("config_json",migrated).commit())
+                    throw new IllegalStateException("Не удалось обновить пути конфигурации. Предыдущий JSON сохранён.");
+                configJson=migrated;
+            }
             configJson=normalizeInstalledMetadata(configJson);
             config=AppConfig.parse(configJson);jsonDraft=configJson;
         }catch(Exception e){configError=message(e);jsonDraft=configJson!=null?configJson:"{}";}
@@ -100,6 +114,8 @@ public final class MainActivity extends Activity {
         header=new TextView(this);header.setTextSize(23);header.setTextColor(TEXT);header.setTypeface(null,Typeface.BOLD);
         outer.addView(header,new LinearLayout.LayoutParams(-1,-2));
         nav=new LinearLayout(this);nav.setOrientation(LinearLayout.HORIZONTAL);outer.addView(nav,new LinearLayout.LayoutParams(-1,-2));
+        operationLabel=text("",14,MUTED);outer.addView(operationLabel);
+        operationProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);operationProgress.setMax(100);outer.addView(operationProgress,new LinearLayout.LayoutParams(-1,dp(8)));
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);scroll.addView(content,new ScrollView.LayoutParams(-1,-2));
         outer.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(outer);outer.requestApplyInsets();
@@ -160,10 +176,12 @@ public final class MainActivity extends Activity {
     }
     void buildUpload(){
         LinearLayout c=card("Источник файлов");
+        sourceKey="";
         sourceLabel=text("",15,TEXT);add(c,sourceLabel);
+        fileSelectionList=new LinearLayout(this);fileSelectionList.setOrientation(LinearLayout.VERTICAL);add(c,fileSelectionList);
         LinearLayout r=row();
         folderButton=button("Папка…",()->pickFolder(PICK_FOLDER,null),false);
-        filesButton=button("Файлы…",this::pickFiles,false);clearButton=button("Очистить",()->{folder=null;files.clear();releaseUnusedPermissions();refresh();},false);
+        filesButton=button("Файлы…",this::pickFiles,false);clearButton=button("Очистить",()->{if(!busy&&!UploadService.state.busy){folder=null;files.clear();releaseUnusedPermissions();refresh();}},false);
         weight(r,folderButton);weight(r,filesButton);weight(r,clearButton);add(c,r);
         add(c,text("Если источник не выбран, используется папка по умолчанию для категории.",13,MUTED));
         send=button("Отправить",this::send,true);add(c,send);
@@ -171,6 +189,19 @@ public final class MainActivity extends Activity {
         c=card("Прогресс загрузки");stateText=text("",16,TEXT);stateDetail=text("",14,MUTED);add(c,stateText);add(c,stateDetail);
         uploadProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);uploadProgress.setMax(100);add(c,uploadProgress);
         cancelUpload=button("Отменить загрузку",()->startService(new Intent(this,UploadService.class).setAction(UploadService.ACTION_CANCEL)),false);add(c,cancelUpload);
+    }
+    void renderSelectedFiles(){
+        fileSelectionList.removeAllViews();fileRemoveButtons.clear();
+        if(folder!=null)return;
+        for(Uri uri:files){
+            LinearLayout row=row();TextView name=text(MediaSelection.label(getContentResolver(),uri),14,TEXT);weight(row,name);
+            Button remove=button("×",()->removeSelectedFile(uri),false);remove.setContentDescription("Убрать из списка: "+name.getText());
+            row.addView(remove,new LinearLayout.LayoutParams(dp(48),-2));fileRemoveButtons.add(remove);add(fileSelectionList,row);
+        }
+    }
+    void removeSelectedFile(Uri uri){
+        if(busy||UploadService.state.busy)return;
+        files.remove(uri);releaseUnusedPermissions();refresh();
     }
     void buildSettings(){
         LinearLayout c;
@@ -188,7 +219,7 @@ public final class MainActivity extends Activity {
             if(token.isEmpty()){alert("Токен","Введите токен.");return;}
             prefs.edit().putString("token",token).apply();toast("Токен сохранён");
         },true);
-        Button check=button("Проверить",()->remoteWithToken(tokenInput.getText().toString(),disk->disk.checkToken(),ok->toast("Соединение установлено")),false);
+        Button check=button("Проверить",()->{operationTitle="Проверка токена…";remoteWithToken(tokenInput.getText().toString(),disk->disk.checkToken(),ok->toast("Соединение установлено"));},false);
         weight(r,save);weight(r,check);add(c,r);actions.add(save);actions.add(check);
 
         c=card("Локальные папки по умолчанию");
@@ -207,7 +238,7 @@ public final class MainActivity extends Activity {
         Button dateButton=button(registryDate.format(AppConfig.DATE),()->chooseDate(registryDate,day->{
             registryDate=day;registryDraft="";registryStatus="";showTab(1);
             if(config==null)return;
-            remote(disk->new DateRegistry(config,disk).lookup(day),suffix->{registryDraft=suffix==null?"":suffix;registryStatus=suffix==null?"Записи на эту дату нет.":"Приписка найдена.";showTab(1);});
+            remote("Чтение приписки…",disk->new DateRegistry(config,disk).lookup(day),suffix->{registryDraft=suffix==null?"":suffix;registryStatus=suffix==null?"Записи на эту дату нет.":"Приписка найдена.";showTab(1);});
         }),false);add(c,dateButton);actions.add(dateButton);
         registryInput=input("Приписка, например Рождество",registryDraft);track(registryInput,s->registryDraft=s);add(c,registryInput);
         Button saveDate=button("Сохранить на Яндекс.Диске",this::saveRegistry,true);add(c,saveDate);actions.add(saveDate);
@@ -215,13 +246,20 @@ public final class MainActivity extends Activity {
         Button recover=button("Снять зависшую блокировку",()->new AlertDialog.Builder(this).setTitle("Восстановление приписок")
                 .setMessage("Убедитесь, что другие устройства завершили редактирование. Будет снята только пустая блокировка старше 15 минут; файл приписок останется прежним.")
                 .setNegativeButton("Отмена",null).setPositiveButton("Снять блокировку",(d,w)->{
-                    if(config!=null)remote(disk->new DateRegistry(config,disk).releaseStaleLock(),removed->{registryStatus=removed?"Блокировка снята. Теперь сохраните приписку.":"Блокировки нет.";showTab(1);});
+                    if(config!=null)remote("Снятие зависшей блокировки…",disk->new DateRegistry(config,disk).releaseStaleLock(),removed->{registryStatus=removed?"Блокировка снята. Теперь сохраните приписку.":"Блокировки нет.";showTab(1);});
                 }).show(),false);add(c,recover);actions.add(recover);
         registryStatusView=text(registryStatus,13,MUTED);add(c,registryStatusView);
 
     }
     void buildServiceData(){
         LinearLayout c=card("Конфигурация");
+        add(c,text("Полный экспорт содержит токен и локальные папки. Перед импортом рекомендуется сохранить текущие настройки.",13,MUTED));
+        Button export=button("Экспорт JSON…",this::exportSettings,false);add(c,export);actions.add(export);
+        Button share=button("Поделиться JSON…",this::shareSettings,false);add(c,share);actions.add(share);
+        Button importButton=button("Импорт JSON…",this::importSettings,false);add(c,importButton);actions.add(importButton);
+        Button remoteSettings=button("Обновить настройки через Яндекс.Диск",()->{
+            if(config!=null)remote("Скачивание JSON настроек…",disk->SettingsTransfer.download(config,disk),this::confirmSettingsImport);
+        },true);add(c,remoteSettings);actions.add(remoteSettings);
         try{
             ConfigurationForm form=new ConfigurationForm(this,jsonDraft,value->jsonDraft=value,this::saveConfig);
             add(c,form);actions.add(form.saveButton);
@@ -256,6 +294,12 @@ public final class MainActivity extends Activity {
     }
     void refresh(){
         boolean upload=UploadService.state.busy,locked=busy||upload;
+        operationLabel.setVisibility(locked?View.VISIBLE:View.GONE);operationProgress.setVisibility(locked?View.VISIBLE:View.GONE);
+        if(locked){
+            int percent=busy?operationPercent:UploadService.state.percent;
+            operationLabel.setText(busy?operationTitle:UploadService.state.title);
+            operationProgress.setIndeterminate(percent<0);if(percent>=0)operationProgress.setProgress(percent);
+        }
         for(int i=0;i<nav.getChildCount();i++){View v=nav.getChildAt(i);v.setEnabled(!locked);}
         for(Button b:actions)b.setEnabled(!locked);
         if(tab==0&&sourceLabel!=null){
@@ -264,7 +308,9 @@ public final class MainActivity extends Activity {
                 sourceKey=key;
                 sourceText=folder!=null?"Папка: "+MediaSelection.label(getContentResolver(),folder):
                         files.isEmpty()?"Источник не выбран":files.size()==1?MediaSelection.label(getContentResolver(),files.get(0)):"Выбрано файлов: "+files.size();
+                renderSelectedFiles();
             }
+            for(Button b:fileRemoveButtons)b.setEnabled(!locked);
             sourceLabel.setText(sourceText);
             send.setEnabled(!locked&&config!=null);folderButton.setEnabled(!locked);filesButton.setEnabled(!locked);clearButton.setEnabled(!locked);
             UploadService.State s=UploadService.state;
@@ -275,17 +321,72 @@ public final class MainActivity extends Activity {
             updateProgress.setVisibility(updatePercent==-2?View.GONE:View.VISIBLE);
             updateProgress.setIndeterminate(updatePercent<0);if(updatePercent>=0)updateProgress.setProgress(updatePercent);
             updateStatusView.setText(updateStatus);registryStatusView.setText(registryStatus);
-            cancelRemote.setEnabled(busy);
+            cancelRemote.setEnabled(busy&&remoteCancel!=null);
             if(config==null){updateButton.setEnabled(false);}
         }
     }
 
     interface Work<T>{T run(DiskClient disk)throws Exception;}
-    <T>void remote(Work<T> work,Consumer<T> complete){remoteWithToken(token(this),work,complete);}
+    <T>void documentWork(String title,java.util.concurrent.Callable<T> work,Consumer<T> complete){
+        if(busy||UploadService.state.busy)return;
+        busy=true;operationTitle=title;operationPercent=-1;refresh();
+        executor.execute(()->{
+            try{T result=work.call();runOnUiThread(()->{if(destroyed)return;busy=false;refresh();try{complete.accept(result);}catch(Exception e){alert("Настройки",message(e));}});}
+            catch(Exception e){runOnUiThread(()->{if(destroyed)return;busy=false;refresh();alert("Настройки",message(e));});}
+        });
+    }
+    void exportSettings(){
+        if(busy||UploadService.state.busy)return;
+        try{
+            pendingExport=SettingsTransfer.export(prefs,configJson);
+            Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_TITLE,SettingsProvider.FILE);
+            startActivityForResult(intent,PICK_EXPORT);
+        }catch(Exception e){pendingExport=null;alert("Экспорт",message(e));}
+    }
+    void shareSettings(){
+        if(busy||UploadService.state.busy)return;
+        documentWork("Подготовка JSON для отправки…",()->{
+            String raw=SettingsTransfer.export(prefs,configJson);
+            File target=new File(getCacheDir(),SettingsProvider.FILE),part=new File(getCacheDir(),SettingsProvider.FILE+".tmp");
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(part)){out.write(raw.getBytes(StandardCharsets.UTF_8));}
+            if(target.exists()&&!target.delete())throw new java.io.IOException("Не удалось заменить экспорт");
+            if(!part.renameTo(target))throw new java.io.IOException("Не удалось сохранить экспорт");
+            return Uri.parse("content://"+getPackageName()+".settings/settings.json");
+        },uri->{
+            Intent intent=new Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_STREAM,uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.setClipData(ClipData.newRawUri("JSON настроек",uri));startActivity(Intent.createChooser(intent,"Поделиться настройками (содержит токен)"));
+        });
+    }
+    void importSettings(){
+        if(busy||UploadService.state.busy)return;
+        try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE),PICK_IMPORT);}
+        catch(Exception e){alert("Импорт",message(e));}
+    }
+    void confirmSettingsImport(SettingsTransfer.Parsed data){
+        new AlertDialog.Builder(this).setTitle("Импорт настроек")
+                .setMessage("Импорт заменит текущую конфигурацию и настройки этой платформы. Рекомендуется сначала экспортировать текущие данные. Продолжить?")
+                .setNegativeButton("Отмена",null)
+                .setNeutralButton("Сначала экспортировать…",(d,w)->{resumeImport=data;exportSettings();})
+                .setPositiveButton("Импортировать",(d,w)->applyImportedSettings(data)).show();
+    }
+    void applyImportedSettings(SettingsTransfer.Parsed data){
+        if(busy||UploadService.state.busy)return;
+        try{
+            String normalized=normalizeInstalledMetadata(data.configuration.toString());AppConfig imported=AppConfig.parse(normalized);
+            documentWork("Импорт настроек…",()->{SettingsTransfer.apply(prefs,data,normalized,configJson);return normalized;},raw->{
+                config=imported;configJson=raw;jsonDraft=raw;configError="";showTab(2);
+                toast("Настройки импортированы. Для папок на новом устройстве может потребоваться повторный выбор.");
+            });
+        }catch(Exception e){alert("Импорт",message(e));}
+    }
+    <T>void remote(Work<T> work,Consumer<T> complete){remote("Работа с Яндекс.Диском…",work,complete);}
+    <T>void remote(String title,Work<T> work,Consumer<T> complete){operationTitle=title;remoteWithToken(token(this),work,complete);}
     <T>void remoteWithToken(String token,Work<T> work,Consumer<T> complete){
         if(busy||UploadService.state.busy)return;
         if(token==null||token.trim().isEmpty()){alert("Токен","Сначала сохраните токен в настройках.");return;}
-        busy=true;remoteCancel=new DiskClient.Cancellation();DiskClient.Cancellation cancellation=remoteCancel;refresh();
+        busy=true;operationPercent=-1;remoteCancel=new DiskClient.Cancellation();DiskClient.Cancellation cancellation=remoteCancel;refresh();
         executor.execute(()->{
             try{T result=work.run(new DiskClient(token,cancellation));cancellation.check();
                 runOnUiThread(()->{if(destroyed)return;busy=false;remoteCancel=null;refresh();try{complete.accept(result);}catch(Exception e){alert("Операция",message(e));}});
@@ -309,7 +410,7 @@ public final class MainActivity extends Activity {
         if(config==null||busy||UploadService.state.busy)return;
         if(token(this).isEmpty()){showTab(1);alert("Токен","Сначала сохраните токен.");return;}
         chooseQuestion(config.root,destination->chooseDate(LocalDate.now(),day->
-                remote(disk->new DateRegistry(config,disk).lookup(day),saved->{
+                remote("Проверка приписки перед загрузкой…",disk->new DateRegistry(config,disk).lookup(day),saved->{
                     if(saved!=null)sendResolved(destination,day,saved);
                     else if(config.askSuffix)chooseSuffix(suffix->sendResolved(destination,day,suffix));
                     else sendResolved(destination,day,"");
@@ -378,6 +479,20 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==PICK_EXPORT){
+            String raw=pendingExport;pendingExport=null;SettingsTransfer.Parsed resume=resumeImport;resumeImport=null;
+            if(result!=RESULT_OK||data==null||data.getData()==null||raw==null)return;
+            Uri uri=data.getData();documentWork("Экспорт настроек…",()->{
+                try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
+                    if(out==null)throw new java.io.IOException("Файл для экспорта недоступен");out.write(raw.getBytes(StandardCharsets.UTF_8));
+                }return true;
+            },ok->{toast("Все настройки сохранены в JSON");if(resume!=null)confirmSettingsImport(resume);});return;
+        }
+        if(request==PICK_IMPORT){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null){Uri uri=data.getData();
+                documentWork("Чтение и проверка JSON…",()->SettingsTransfer.parse(SettingsTransfer.read(getContentResolver().openInputStream(uri))),this::confirmSettingsImport);
+            }return;
+        }
         if(request==INSTALL_PERMISSION){if(getPackageManager().canRequestPackageInstalls())openInstaller();else toast("Разрешение на установку не предоставлено");return;}
         if(request!=PICK_FOLDER&&request!=PICK_FILES&&request!=PICK_DEFAULT)return;
         if(result!=RESULT_OK||data==null){pendingDestinationId=null;pendingRemote=null;defaultTargetId=null;return;}
@@ -396,7 +511,7 @@ public final class MainActivity extends Activity {
             }else{
                 ArrayList<Uri> selected=UriAccess.pickedFiles(data);
                 for(Uri uri:selected)UriAccess.persist(getContentResolver(),uri,data.getFlags());
-                folder=null;files=selected;
+                folder=null;for(Uri uri:selected)if(!files.contains(uri))files.add(uri);
             }
             releaseUnusedPermissions();
             if(pendingDestinationId!=null&&pendingRemote!=null){
@@ -416,7 +531,7 @@ public final class MainActivity extends Activity {
         if(config==null){alert("JSON",configError);return;}
         try{
             String suffix=AppConfig.validateSuffix(registryDraft);LocalDate date=registryDate;
-            Runnable save=()->remote(disk->{new DateRegistry(config,disk).save(date,suffix);return true;},ok->{
+            Runnable save=()->remote("Сохранение приписки…",disk->{new DateRegistry(config,disk).save(date,suffix);return true;},ok->{
                 registryStatus=suffix.isEmpty()?"Приписка удалена.":"Приписка сохранена на Яндекс.Диске.";refresh();});
             if(suffix.isEmpty())new AlertDialog.Builder(this).setTitle("Удалить приписку?").setMessage("Удалить сохранённую приписку на выбранную дату?")
                     .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w)->save.run()).show();else save.run();
@@ -424,7 +539,7 @@ public final class MainActivity extends Activity {
     }
     void inspectFolders(){
         if(config==null){alert("JSON",configError);return;}
-        LocalDate day=registryDate;remote(disk->new DateRegistry(config,disk).inspect(day),report->showReport(day,report));
+        LocalDate day=registryDate;remote("Проверка папок…",disk->new DateRegistry(config,disk).inspect(day),report->showReport(day,report));
     }
     void showReport(LocalDate day,DateRegistry.Report report){
         registryDraft=report.suffix;if(registryInput!=null)registryInput.setText(report.suffix);
@@ -449,14 +564,14 @@ public final class MainActivity extends Activity {
             DateRegistry.Match item=matches.get(index);
             new AlertDialog.Builder(this).setTitle("Переименовать папку?").setMessage(item.source+"\n→ "+item.target)
                     .setNegativeButton("Отмена",null).setPositiveButton("Переименовать",(d,w)->
-                            remote(disk->{new DateRegistry(config,disk).rename(day,item);return true;},ok->{toast("Папка переименована");inspectFolders();})).show();
+                            remote("Переименование папки…",disk->{new DateRegistry(config,disk).rename(day,item);return true;},ok->{toast("Папка переименована");inspectFolders();})).show();
         }).setNegativeButton("Отмена",null).show();
     }
     void checkUpdate(){
         if(config==null)return;
         if(token(this).isEmpty()){alert("Токен","Сначала сохраните токен.");return;}
         updateStatus="Проверка версии на Яндекс.Диске…";updatePercent=-1;
-        remote(disk->new AndroidUpdate(config,disk).check(),release->{
+        remote("Проверка обновлений…",disk->new AndroidUpdate(config,disk).check(),release->{
             if(installedVersion.equals(release.version)){updateStatus="Установлена актуальная версия.";updatePercent=100;refresh();return;}
             updateStatus="Доступна версия "+release.version;updatePercent=-2;refresh();
             new AlertDialog.Builder(this).setTitle("Обновление").setMessage("Версия "+release.version+". Скачать APK и открыть системный установщик?")
@@ -466,9 +581,9 @@ public final class MainActivity extends Activity {
     void downloadUpdate(AndroidUpdate.Release release){
         updateStatus="Скачивание APK…";updatePercent=-1;refresh();
         final long[] last={0};
-        remote(disk->new AndroidUpdate(config,disk).prepare(this,release,(done,total)->{
+        remote("Скачивание и проверка APK…",disk->new AndroidUpdate(config,disk).prepare(this,release,(done,total)->{
             long now=System.nanoTime();if(done!=total&&now-last[0]<100_000_000L)return;last[0]=now;
-            runOnUiThread(()->{if(!destroyed){updatePercent=total>0?(int)Math.min(100,done*100.0/total):-1;refresh();}});
+            runOnUiThread(()->{if(!destroyed){updatePercent=total>0?(int)Math.min(100,done*100.0/total):-1;operationPercent=updatePercent;refresh();}});
         }),file->{updatePercent=100;updateStatus="APK скачан и проверен.";refresh();installUpdate();});
     }
     void installUpdate(){

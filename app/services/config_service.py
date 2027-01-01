@@ -64,6 +64,11 @@ class AppInfo:
     windows_version_path: str | None = None
     android_apk_path: str | None = None
     android_version_path: str | None = None
+    settings_path: str | None = None
+
+    @property
+    def settings_file(self) -> str:
+        return self.settings_path or f"{self.registry_path.rsplit('/', 1)[0]}/{self.name}_settings.json"
 
     @property
     def windows_archive(self) -> str:
@@ -144,7 +149,7 @@ def parse_app_info(data) -> AppInfo:
         raise ConfigError("app.update_path: путь содержит управляющие символы.")
     updates = {}
     for key, suffix in (("windows_archive_path", ".zip"), ("windows_version_path", ".txt"),
-                        ("android_apk_path", ".apk"), ("android_version_path", ".txt")):
+                        ("android_apk_path", ".apk"), ("android_version_path", ".txt"), ("settings_path", ".json")):
         if key not in data:
             continue
         value = _text(data, key)
@@ -226,6 +231,30 @@ def parse_routing(data) -> RoutingConfig:
     return RoutingConfig(root, tuple(destinations.values()), suffixes,
                          parse_app_info(data["app"]) if "app" in data else None,
                          ask_date_suffix)
+
+
+def migrate_update_locations(data, bundled):
+    """Move only known 1.1.3/1.1.4 defaults and the reported folder typo."""
+    app = data.get("app", {})
+    if app.get("version") not in ("1.1.3", "1.1.4") or bundled.get("app", {}).get("version") != "1.1.5":
+        return False
+    previous = {
+        "android_apk_path": ("/Медиатека/Софт/Windows/YadiskUploader_android.apk",),
+        "android_version_path": ("/Медиатека/Софт/Windows/YadiskUploader_android_версия.txt",),
+        "date_suffixes_path": (
+            "/Программы/YadiskUploader/YadiskUploader_date_suffixes.txt",
+            "/Медиатека/Программный_данные/YadiskUploader_date_suffixes.txt",
+        ),
+    }
+    changed = False
+    if "settings_path" not in app and "settings_path" in bundled["app"]:
+        app["settings_path"] = bundled["app"]["settings_path"]
+        changed = True
+    for key, values in previous.items():
+        if app.get(key) in values:
+            app[key] = bundled["app"][key]
+            changed = True
+    return changed
 
 
 class ConfigService:
