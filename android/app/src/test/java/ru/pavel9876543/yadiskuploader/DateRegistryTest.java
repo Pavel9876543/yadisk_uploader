@@ -76,7 +76,7 @@ public class DateRegistryTest {
     @Test public void lockAndMalformedRegistryProtectExistingData()throws Exception{
         MemoryStore disk=new MemoryStore();DateRegistry registry=new DateRegistry(AppConfig.parse(JSON),disk);
         disk.dirs.add(registry.path+".lock");
-        try{registry.save(DAY,"Рождество");fail();}catch(IllegalStateException expected){}
+        registry.save(DAY,"Рождество");
         disk.dirs.remove(registry.path+".lock");
         disk.files.put(registry.path,"bad".getBytes(StandardCharsets.UTF_8));
         try{registry.save(DAY,"Рождество");fail();}catch(IllegalArgumentException expected){}

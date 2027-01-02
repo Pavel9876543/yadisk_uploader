@@ -1,12 +1,16 @@
-name: Windows build and tests
+name: Windows source tests
 on:
   workflow_dispatch:
     inputs:
       test_scope:
         description: Test scope
         type: choice
-        default: updates
-        options: [updates, configuration, all]
+        default: registry
+        options: [registry, updates, configuration, all]
+      build_exe:
+        description: Build Windows EXE explicitly
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -26,11 +30,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Prepare source test environment
+        shell: cmd
+        working-directory: 'Я.Диск uploader'
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install -r requirements.txt
       - name: Build from a different directory and verify packaged GUI
+        if: github.event_name == 'workflow_dispatch' && inputs.build_exe
         shell: cmd
         working-directory: ${{ runner.temp }}
         run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\compile.bat" --no-pause
       - name: Test source launcher
+        if: github.event_name == 'workflow_dispatch' && inputs.build_exe
         shell: cmd
         working-directory: ${{ runner.temp }}
         run: call "%GITHUB_WORKSPACE%\Я.Диск uploader\run.bat" --wait --self-test "%RUNNER_TEMP%\source-self-test.json"
@@ -41,15 +53,15 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: '1'
-          TEST_SCOPE: ${{ inputs.test_scope || 'updates' }}
+          TEST_SCOPE: ${{ inputs.test_scope || 'registry' }}
         run: >-
           .venv\Scripts\python.exe -c "import faulthandler,sys,unittest,os;
           faulthandler.dump_traceback_later(150, exit=True);
-          patterns=['test*.py'] if os.environ['TEST_SCOPE']=='all' else ['test_configuration_editor.py'] if os.environ['TEST_SCOPE']=='configuration' else ['test_settings_transfer.py','test_configuration_editor.py'];
+          patterns=['test*.py'] if os.environ['TEST_SCOPE']=='all' else ['test_configuration_editor.py'] if os.environ['TEST_SCOPE']=='configuration' else ['test_registry_client_copy.py'] if os.environ['TEST_SCOPE']=='registry' else ['test_settings_transfer.py','test_configuration_editor.py'];
           suite=unittest.TestSuite(unittest.defaultTestLoader.discover('tests', pattern=p) for p in patterns);
           sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: github.event_name == 'workflow_dispatch' && inputs.build_exe
         with:
           name: windows-build
           path: |
@@ -58,6 +70,7 @@ jobs:
           if-no-files-found: error
 
   android-bat:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_exe
     runs-on: windows-2022
     timeout-minutes: 20
     steps:

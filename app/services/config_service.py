@@ -236,7 +236,7 @@ def parse_routing(data) -> RoutingConfig:
 def migrate_update_locations(data, bundled):
     """Move only known 1.1.3/1.1.4 defaults and the reported folder typo."""
     app = data.get("app", {})
-    if app.get("version") not in ("1.1.3", "1.1.4") or bundled.get("app", {}).get("version") != "1.1.5":
+    if app.get("version") not in ("1.1.3", "1.1.4") or bundled.get("app", {}).get("version") not in ("1.1.5", "1.1.6"):
         return False
     previous = {
         "android_apk_path": ("/Медиатека/Софт/Windows/YadiskUploader_android.apk",),

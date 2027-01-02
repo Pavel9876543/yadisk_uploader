@@ -81,11 +81,12 @@ public class RedirectTransferTest {
         LocalDate day=LocalDate.of(2027,1,2);String expected=original+"2027.01.02 Праздник\n";
         disk.metadata.put(REGISTRY,new DiskClient.Meta(original.getBytes(StandardCharsets.UTF_8).length,"file"));
         disk.queue(302,"","/registry-old");disk.queue(200,original,null);
+        disk.queue(302,"","/registry-current");disk.queue(200,original,null);
         Connection put=disk.queue(201,"",null);
         put.responseHook=()->disk.metadata.put(REGISTRY,new DiskClient.Meta(expected.getBytes(StandardCharsets.UTF_8).length,"file"));
         disk.queue(302,"","/registry-new");disk.queue(200,expected,null);
         new DateRegistry(config(),disk).save(day,"Праздник");
-        assertEquals(expected,put.sent.toString("UTF-8"));assertTrue(disk.released);disk.allClosed();
+        assertEquals(expected,put.sent.toString("UTF-8"));assertFalse(disk.released);disk.allClosed();
     }
     @Test public void registryFirstCreationCanVerifyRedirectedDownload()throws Exception{
         NetworkDisk disk=new NetworkDisk();String expected="2027.01.02 Праздник\n";
@@ -93,7 +94,7 @@ public class RedirectTransferTest {
         put.responseHook=()->disk.metadata.put(REGISTRY,new DiskClient.Meta(expected.getBytes(StandardCharsets.UTF_8).length,"file"));
         disk.queue(302,"","/created");disk.queue(200,expected,null);
         new DateRegistry(config(),disk).save(LocalDate.of(2027,1,2),"Праздник");
-        assertEquals(expected,put.sent.toString("UTF-8"));assertTrue(disk.released);disk.allClosed();
+        assertEquals(expected,put.sent.toString("UTF-8"));assertFalse(disk.released);disk.allClosed();
     }
     @Test public void uploadRedirectsReplayPutWithSameBytesAndNoToken()throws Exception{
         for(int code:new int[]{301,302,307,308}){

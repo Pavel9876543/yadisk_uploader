@@ -372,6 +372,9 @@ class DiskClient implements DateRegistry.Store {
     @Override public void write(String path,byte[] content)throws Exception{
         upload(path,content.length,()->new ByteArrayInputStream(content),true,(done,total)->{});
     }
+    @Override public void writeFile(String path,File file)throws Exception{
+        upload(path,file.length(),()->new java.io.FileInputStream(file),true,(done,total)->{});
+    }
     void download(String path,OutputStream output,long size,Progress progress)throws Exception{
         String href=link(path,false,false);
         HttpURLConnection conn=get(href,false);

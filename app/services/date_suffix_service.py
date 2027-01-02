@@ -1,9 +1,10 @@
 """One shared UTF-8 date/suffix registry on Yandex.Disk, used by Windows and Android."""
 
 import io
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import yadisk
 
@@ -56,8 +57,9 @@ class BoundedBuffer(io.BytesIO):
 
 
 class DateSuffixService:
-    def __init__(self, app: AppInfo, token: str, *, disk_factory=None):
+    def __init__(self, app: AppInfo, token: str, *, disk_factory=None, temporary_directory=None):
         self.app = app
+        self.temporary_directory = temporary_directory
         self.path = app.registry_path
         self.lock_path = f"{self.path}.lock"
         self.disk_factory = disk_factory or (lambda: yadisk.YaDisk(
@@ -74,12 +76,12 @@ class DateSuffixService:
         if meta.type != "dir":
             raise SuffixServiceError(f"Вместо папки для приписок найден файл: {parent}.")
 
-    def _read(self, disk):
+    def _read_bytes(self, disk):
         self._require_parent(disk)
         try:
             meta = disk.get_meta(self.path, fields=["size", "type"])
         except yadisk.exceptions.PathNotFoundError:
-            return {}
+            return b""
         if meta.type != "file" or not isinstance(meta.size, int) or not 0 <= meta.size <= MAX_REGISTRY_BYTES:
             raise SuffixServiceError("Некорректный размер файла приписок.")
         with BoundedBuffer() as stream:
@@ -88,51 +90,44 @@ class DateSuffixService:
             if stream.tell() != meta.size:
                 raise SuffixServiceError("Файл приписок изменился во время чтения. Повторите попытку.")
             stream.truncate(stream.tell())
-            return parse_registry(stream.getvalue())
+            return stream.getvalue()
+
+    def _read(self, disk):
+        return parse_registry(self._read_bytes(disk))
 
     def lookup(self, day: date) -> str | None:
         with self.disk_factory() as disk:
             return self._read(disk).get(day)
 
-    def save(self, day: date, suffix: str) -> None:
-        """Serialize concurrent writes by atomically creating the shared lock directory."""
+    _UNSET = object()
+
+    def save(self, day: date, suffix: str, *, expected=_UNSET) -> None:
+        """Edit a disposable local copy and overwrite the remote file, without remote locks."""
         suffix = validate_suffix(suffix)
-        with self.disk_factory() as disk:
-            self._require_parent(disk)
-            try:
-                # Do not retry mkdir a second time after an uncertain response: that could
-                # mistake our own existing directory for a lock held by another client.
-                disk.mkdir(self.lock_path, n_retries=0)
-            except yadisk.exceptions.PathExistsError as exc:
-                raise SuffixServiceError("Файл приписок заблокирован текущей или незавершённой операцией. "
-                                         "Если другие устройства уже закончили работу, в настройках нажмите "
-                                         "«Снять зависшую блокировку». Путь: " + self.lock_path) from exc
-            save_error = None
-            try:
-                records = self._read(disk)
+        with tempfile.TemporaryDirectory(prefix="yadisk-suffix-", dir=self.temporary_directory) as directory:
+            local = Path(directory) / "date_suffixes.txt"
+            with self.disk_factory() as disk:
+                local.write_bytes(self._read_bytes(disk))
+                records = parse_registry(local.read_bytes())
+                previous = records.get(day)
+                if expected is not self._UNSET and previous != expected:
+                    raise SuffixServiceError("Приписка на эту дату изменилась. Сейчас: «" + (previous or "нет")
+                                             + "». Нажмите «Сохранить» ещё раз, чтобы подтвердить замену.")
+                # Refresh just before upload and preserve edits to other dates made while confirming.
+                latest = self._read(disk)
+                if latest.get(day) != previous:
+                    raise SuffixServiceError("Приписка изменилась во время операции. Нажмите «Сохранить» ещё раз для подтверждения.")
+                records = latest
                 if suffix:
                     records[day] = suffix
                 else:
                     records.pop(day, None)
-                with io.BytesIO(serialize_registry(records)) as stream:
-                    disk.upload(stream, self.path, overwrite=True, timeout=(10, 30),
-                                spoof_user_agent=False)
+                local.write_bytes(serialize_registry(records))
+                with local.open("rb") as stream:
+                    disk.upload(stream, self.path, overwrite=True, timeout=(10, 30), spoof_user_agent=False)
                 if self._read(disk) != records:
                     raise SuffixServiceError(f"Не удалось подтвердить сохранение приписок: {self.path}.")
-            except Exception as exc:
-                save_error = exc
-                raise
-            finally:
-                try:
-                    disk.remove(self.lock_path, permanently=True, wait=True, poll_timeout=60)
-                except yadisk.exceptions.PathNotFoundError:
-                    pass
-                except Exception as exc:
-                    if save_error is None:
-                        raise SuffixServiceError(
-                            "Приписка сохранена, но не удалось снять блокировку файла. "
-                            f"Проверьте блокировку {self.lock_path} на Яндекс.Диске.") from exc
-
+        # TemporaryDirectory removes the copy after all handles have closed, including on failure.
 
     def release_stale_lock(self):
         """Explicit recovery only; never expire an active writer automatically."""
