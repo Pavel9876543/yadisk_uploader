@@ -5,8 +5,8 @@ on:
       test_scope:
         description: Test scope
         type: choice
-        default: registry
-        options: [registry, updates, configuration, all]
+        default: video
+        options: [video, registry, updates, configuration, all]
       build_exe:
         description: Build Windows EXE explicitly
         type: boolean
@@ -53,11 +53,11 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: '1'
-          TEST_SCOPE: ${{ inputs.test_scope || 'registry' }}
+          TEST_SCOPE: ${{ inputs.test_scope || 'video' }}
         run: >-
           .venv\Scripts\python.exe -c "import faulthandler,sys,unittest,os;
           faulthandler.dump_traceback_later(150, exit=True);
-          patterns=['test*.py'] if os.environ['TEST_SCOPE']=='all' else ['test_configuration_editor.py'] if os.environ['TEST_SCOPE']=='configuration' else ['test_registry_client_copy.py'] if os.environ['TEST_SCOPE']=='registry' else ['test_settings_transfer.py','test_configuration_editor.py'];
+          patterns=['test*.py'] if os.environ['TEST_SCOPE']=='all' else ['test_configuration_editor.py'] if os.environ['TEST_SCOPE']=='configuration' else ['test_video_upload.py'] if os.environ['TEST_SCOPE']=='video' else ['test_registry_client_copy.py'] if os.environ['TEST_SCOPE']=='registry' else ['test_settings_transfer.py','test_configuration_editor.py'];
           suite=unittest.TestSuite(unittest.defaultTestLoader.discover('tests', pattern=p) for p in patterns);
           sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
       - uses: actions/upload-artifact@v4

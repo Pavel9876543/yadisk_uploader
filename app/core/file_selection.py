@@ -16,7 +16,7 @@ def is_video(path: Path) -> bool:
 
 
 def upload_name(path: Path) -> str:
-    return path.with_suffix(".mp4").as_posix() if is_video(path) else path.as_posix()
+    return path.as_posix()
 
 
 class UploadCancelled(RuntimeError):
