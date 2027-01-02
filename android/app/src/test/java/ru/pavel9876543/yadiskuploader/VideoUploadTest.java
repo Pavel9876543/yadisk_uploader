@@ -45,12 +45,12 @@ public class VideoUploadTest {
     boolean upload(MemoryDisk disk,long size)throws Exception{
         return disk.uploadVideo(TARGET,size,()->new ByteArrayInputStream(DATA),(done,total)->{});
     }
-    @Test public void allVideoExtensionsBecomeLowercaseMp4AfterUpload()throws Exception{
+    @Test public void allVideoExtensionsAreRestoredExactlyAfterUpload()throws Exception{
         for(String extension:List.of("MOV","mkv","avi","MP4","flv","mxf","m2v")){
             MemoryDisk disk=new MemoryDisk();
             String source=TARGET.substring(0,TARGET.lastIndexOf('.'))+"."+extension;
             assertTrue(disk.uploadVideo(source,DATA.length,()->new ByteArrayInputStream(DATA),(done,total)->{}));
-            assertEquals(DATA.length,disk.files.get(TARGET).size);
+            assertEquals(DATA.length,disk.files.get(source).size);
             assertFalse(disk.files.containsKey(disk.temporary));
         }
     }

@@ -26,11 +26,11 @@ class VideoUploadTest(unittest.TestCase):
         with YadiskClient(disk_factory=self.server.factory) as client:
             return client.upload_folder(self.root, "/Видео", files=files, **kwargs)
 
-    def test_video_uses_extensionless_staging_then_mp4_and_is_sequential(self):
+    def test_video_uses_extensionless_staging_then_original_extension_and_is_sequential(self):
         result = self.run_upload(["nested/Запись.MOV", "second.mkv", "third.MP4"])
         self.assertEqual((result.uploaded, result.failed), (3, ()))
         self.assertEqual(self.server.max_concurrent, 1)
-        self.assertEqual(set(self.server.uploaded), {"/Видео/nested/Запись.mp4", "/Видео/second.mp4", "/Видео/third.mp4"})
+        self.assertEqual(set(self.server.uploaded), {"/Видео/nested/Запись.MOV", "/Видео/second.mkv", "/Видео/third.MP4"})
         for source, target in self.server.moves:
             self.assertNotIn(".", Path(source).name)
             self.assertEqual(Path(source).parent, Path(target).parent)
@@ -46,17 +46,16 @@ class VideoUploadTest(unittest.TestCase):
             self.assertEqual(self.run_upload(["clip.avi"]).uploaded, 1)
         self.assertEqual(len(self.server.moves), 1)
 
-    def test_existing_mp4_is_skipped(self):
-        self.server.existing.add("/Видео/clip.mp4")
+    def test_existing_original_name_is_skipped(self):
+        self.server.existing.add("/Видео/clip.mov")
         result = self.run_upload(["clip.mov"])
         self.assertEqual((result.uploaded, result.skipped), (0, 1))
         self.assertEqual(self.server.events, [])
 
-    def test_normalized_name_collision_fails_before_network(self):
-        with self.assertRaisesRegex(ValueError, "одинаковое имя"):
-            self.run_upload(["clip.mov", "CLIP.mkv"])
-        self.assertEqual(self.server.paths, {"/"})
-        self.assertEqual(self.server.events, [])
+    def test_different_extensions_with_same_stem_remain_distinct(self):
+        result = self.run_upload(["clip.mov", "CLIP.mkv"])
+        self.assertEqual(result.uploaded, 2)
+        self.assertEqual(set(self.server.uploaded), {"/Видео/clip.mov", "/Видео/CLIP.mkv"})
 
     def test_photo_names_are_not_normalized(self):
         result = self.run_upload(["photo.JPG", "second.jPeG", "sound.WAV"])
@@ -67,7 +66,7 @@ class VideoUploadTest(unittest.TestCase):
     def test_failed_rename_keeps_staging_and_continues_next_video(self):
         original = FakeDisk.move
         def move(disk, source, target, **kwargs):
-            if target.endswith("first.mp4"):
+            if target.endswith("first.mov"):
                 raise PermissionError("Cannot rename")
             return original(disk, source, target, **kwargs)
         with patch.object(FakeDisk, "move", move):
@@ -76,8 +75,8 @@ class VideoUploadTest(unittest.TestCase):
         self.assertEqual(len(result.failed), 1)
         temporary = next(path for path in self.server.uploaded if "__yadisk_video_" in path)
         self.assertIn(temporary, result.failed[0][1])
-        self.assertNotIn("/Видео/first.mp4", self.server.uploaded)
-        self.assertIn("/Видео/second.mp4", self.server.uploaded)
+        self.assertNotIn("/Видео/first.mov", self.server.uploaded)
+        self.assertIn("/Видео/second.mov", self.server.uploaded)
 
     def test_short_remote_video_is_not_renamed(self):
         original = FakeDisk.get_meta
@@ -99,7 +98,7 @@ class VideoUploadTest(unittest.TestCase):
         with patch.object(FakeDisk, "move", move):
             result = self.run_upload(["clip.mov"])
         self.assertEqual(result.uploaded, 0)
-        self.assertEqual(self.server.uploaded["/Видео/clip.mp4"], b"existing")
+        self.assertEqual(self.server.uploaded["/Видео/clip.mov"], b"existing")
         self.assertEqual(len(self.server.uploaded), 2)
 
     def test_photos_remain_parallel_and_video_waits_for_them(self):
